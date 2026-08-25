@@ -41,61 +41,136 @@ have long-running handlers call `context.heartbeat()`. A rejected heartbeat or
 checkpoint aborts the supplied signal and the framework reports `lease-lost`
 without persisting the handler outcome.
 
-## AWS wiring
+## Application API
 
-Use the AWS SDK v3 clients with the provided adapters. The repository's codec
-is an application-owned strict boundary: it must encode a `Task<P,R,C>` to a
-plain DynamoDB document, decode it back with validation, and materialize the
-three GSI fields when a scheduler descriptor exists:
-`schedulerShard` (number), `schedulerAt` (epoch milliseconds), and optionally
-`schedulerReason`.
+Define a task once, then use role-specific APIs. `defineTask()` is the single
+home for typed payload, result, and optional checkpoint validation. The normal
+producer path is `client.enqueue(payload)`: it persists the task, publishes it,
+and safely leaves the watchdog in place if publication fails.
 
 ```ts
+import {
+  createAwsWorkerRuntime,
+  defineTask,
+  workerFrameworkConfigurationFromEnvironment,
+  workerId,
+} from "worker-framework";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { SQSClient } from "@aws-sdk/client-sqs";
-import {
-  DynamoDbTaskRepository,
-  SqsWorkQueue,
-  WorkerFramework,
-  workerFrameworkConfigurationFromEnvironment,
-} from "worker-framework";
+
+const emailTask = defineTask<EmailPayload, EmailResult, EmailCheckpoint>({
+  taskType: "email",
+  payload: emailPayloadCodec,
+  result: emailResultCodec,
+  checkpoint: emailCheckpointCodec,
+  handler: async (context) => {
+    const start = context.task.checkpoint?.nextRecipient ?? 0;
+    for (let index = start; index < context.task.payload.recipientIds.length; index += 1) {
+      const recipientId = context.task.payload.recipientIds[index];
+      await sendEmail(recipientId, {
+        // Stable business idempotency, independent of a fencing epoch.
+        idempotencyKey: `${context.task.taskId}:recipient:${recipientId}`,
+      });
+      if ((await context.checkpoint({ nextRecipient: index + 1 })).kind === "rejected") {
+        return { kind: "retry", error: { code: "LEASE_LOST", message: "Lease lost" } };
+      }
+    }
+    return { kind: "succeeded", result: { sent: context.task.payload.recipientIds.length } };
+  },
+});
 
 const configuration = workerFrameworkConfigurationFromEnvironment();
-const repository = new DynamoDbTaskRepository(
-  DynamoDBDocumentClient.from(new DynamoDBClient({})),
-  taskDocumentCodec, // DynamoTaskDocumentCodec<Payload, Result, Checkpoint>
-  {
-    tableName: configuration.tableName,
-    schedulerIndexName: configuration.schedulerIndexName,
-  },
-);
-const workQueue = new SqsWorkQueue(new SQSClient({}), {
-  queueUrl: configuration.queueUrl,
+const runtime = createAwsWorkerRuntime({
+  configuration,
+  dynamoClient: DynamoDBDocumentClient.from(new DynamoDBClient({})),
+  sqsClient: new SQSClient({}),
+  task: emailTask,
+  workerId: workerId("api-service"),
 });
 
-const worker = new WorkerFramework({
-  configuration,
-  repository,
-  workQueue,
-  // clock, idGenerator, metrics, random, taskDefinition, workerId
-});
+await runtime.client.enqueue({ recipientIds: ["recipient_123"] });
 ```
+
+`createAwsWorkerRuntime()` constructs the DynamoDB repository, SQS queue,
+defaults for time/IDs/randomness/no-op metrics, and a strict DynamoDB document
+codec from the task definition. Payload, result, and checkpoint data are
+serialized and deserialized through their configured codecs, with strict
+document-shape validation. Pass `taskDocumentCodec` only when adopting an
+existing document format that needs a migration adapter.
 
 The DynamoDB table primary key is `taskId` (string). Create a GSI named by
 `WORKER_SCHEDULER_INDEX_NAME` with partition key `schedulerShard` (number) and
-sort key `schedulerAt` (number). Only nonterminal task records with a scheduler
+sort key `schedulerAt` (number), using an `ALL` projection so reconciliation can
+decode the complete task. Only nonterminal task records with a scheduler
 descriptor should materialize both attributes, making the index sparse.
 
-Run `reconcileOnce()` on a bounded periodic scheduler. It claims each due GSI
-entry under a dispatch lease, publishes its `taskId` to SQS, then conditionally
-removes the descriptor. A publish failure leaves the descriptor in place. SQS
-workers pass each received notification to `runMessage()`.
+The runtime intentionally separates deployment roles:
+
+- `runtime.client.enqueue(payload)` is for API/producer services.
+- `runtime.worker.processMessage(message)` is for a directly-polled worker.
+- `runtime.worker.executeTask(taskId)` is for runtimes that own acknowledgement,
+  such as Lambda's SQS event-source mapping.
+- `runtime.reconciler.reconcileOnce(limit)` is one bounded recovery pass.
+
+Checkpointing is application-owned: the handler reads
+`context.task.checkpoint`, performs an idempotent external action, and persists
+the *next* durable cursor through `context.checkpoint(value)`. A rejected
+checkpoint or heartbeat aborts the handler and prevents a final outcome write.
+Checkpointing is not a heartbeat; long-running work must call
+`context.heartbeat()` separately.
 
 The DynamoDB adapter uses consistent reads followed by conditional full-item
 replacement. The condition includes the task ID, state, execution epoch, and
 schedule version; handler mutations additionally require the owning worker and
 an unexpired lease. This is intentional fencing, not a best-effort lock.
+
+## Lambda deployment
+
+Use separate Lambda functions for the SQS worker and scheduled reconciler. They
+share the same task definition, table, queue, and configuration, but each uses
+the role-specific facade.
+
+```ts
+import {
+  createAwsWorkerRuntime,
+  createLambdaEmfMetricSink,
+  createLambdaSqsHandler,
+  createScheduledReconcilerHandler,
+  workerId,
+} from "worker-framework";
+
+function runtime(invocationId: string) {
+  return createAwsWorkerRuntime({
+    configuration,
+    dynamoClient,
+    sqsClient,
+    task: emailTask,
+    workerId: workerId(invocationId),
+    metrics: createLambdaEmfMetricSink({ namespace: "EmailService" }),
+  });
+}
+
+export const sqsHandler = async (event, context) =>
+  createLambdaSqsHandler(runtime(context.awsRequestId).worker)(event);
+
+export const reconcilerHandler = async (_event, context) =>
+  createScheduledReconcilerHandler(
+    runtime(context.awsRequestId).reconciler,
+    { limitPerShard: 100 },
+  )();
+```
+
+Configure the SQS event-source mapping with `ReportBatchItemFailures` and a
+DLQ. The Lambda handler acknowledges all durable framework outcomes and returns
+only malformed records or unexpected infrastructure failures for SQS retry. For
+FIFO queues, pass `{ fifo: true }`; it reports the failed record and every
+unprocessed record, preserving order. [AWS’s SQS Lambda error-handling guide](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
+describes that response model.
+
+Use EventBridge Scheduler to invoke the reconciler on a periodic schedule. The
+protocol is safe if invocations overlap because dispatch leases fence them, but
+restricting reconciler concurrency avoids unnecessary contention.
 
 ## Metrics
 
@@ -124,6 +199,13 @@ Point the CloudWatch agent's file collector at that path:
 The agent forwards the EMF lines; CloudWatch extracts the embedded metrics.
 Grant the agent identity permission to create/write the configured log group and
 stream, and rotate the file using normal OS log rotation.
+
+For Lambda, use `createLambdaEmfMetricSink()` instead. It writes the same valid
+EMF JSON line to stdout without making a CloudWatch API call; Lambda forwards
+stdout to its log stream, so no CloudWatch agent can or should tail `/tmp`.
+[AWS documents this Lambda EMF path](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Libraries.html).
+For Node.js EMF output, keep Lambda’s log format compatible with raw EMF records;
+AWS notes that the JSON log format can prevent recognition. [Lambda log-format guidance](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-logformat.html)
 
 ## Verification
 
