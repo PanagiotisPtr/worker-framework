@@ -112,8 +112,19 @@ schedulerShard = hash(taskId) mod N
 ```
 
 The DynamoDB Stream INSERT consumer publishes `{ taskId }` to SQS. It is
-idempotent and may publish more than once. After an accepted publish it may
-remove the watchdog descriptor **only** with this conditional update:
+idempotent and may publish more than once. The consumer needs `NEW_IMAGE` and
+must decode the same task-document codec as the repository; it dispatches only
+an INSERT whose image is `PENDING` with a `DISPATCH_WATCHDOG` descriptor.
+
+The consumer may use `SendMessageBatch` for up to ten task IDs. It must inspect
+the per-entry result: an accepted entry may be cleaned up, a failed or unknown
+entry must remain eligible for Stream retry/reconciliation. A transport-level
+failure leaves the entire source group unacknowledged. SQS success is durable
+even if subsequent cleanup fails; the descriptor then remains as the intended
+reconciler safety net.
+
+After an accepted publish it may remove the watchdog descriptor **only** with
+this conditional update:
 
 ```text
 ConditionExpression:
@@ -131,6 +142,15 @@ interval between publish and cleanup, that claim changed `state` and
 `scheduleVersion`; this cleanup then fails and cannot remove its lease timer.
 If the stream consumer crashes before a successful publish, the watchdog stays
 in the GSI and the reconciler repairs it.
+
+For Lambda, enable `ReportBatchItemFailures` on the DynamoDB Stream event
+source mapping and return the source record's sequence number for every entry
+whose SQS publication was not accepted. Lambda may retry records after the
+lowest reported sequence, including entries that were already accepted; this is
+another permitted source of duplicate notifications. A bounded retry policy
+must have an on-failure destination and alerting, but can safely discard a
+Stream record after that policy because its unremoved watchdog is still due for
+reconciliation.
 
 ## 6. SQS and worker claim
 

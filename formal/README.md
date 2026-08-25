@@ -23,7 +23,7 @@ claim.
 | --- | --- |
 | DynamoDB task item | `state`, `epoch`, ownership, timer, counter, and scheduler variables |
 | Conditional claim | `Claim(w)` |
-| Stream publish | `StartStreamDispatch` then `PublishAndMaybeClear` |
+| Stream publish (including a partial SQS batch result) | `StartStreamDispatch` then `PublishAndMaybeClear` per task |
 | Reconciler dispatch lease | `StartReconcilerDispatch` |
 | Send failure/crash before accepted send | `DropDispatch` |
 | SQS duplicates | `DuplicateDelivery` |
@@ -37,6 +37,13 @@ exhaustive checking finite. It includes up to two workers, duplicate SQS
 notifications, several epoch changes, send loss before success, and stale
 dispatcher cleanup. The unbounded production protocol uses the same
 transition guards without the bounds.
+
+The implementation batches Stream notifications only as a transport
+optimization: each `SendMessageBatch` entry is independently classified as
+accepted or unaccepted before its matching cleanup is attempted. The model's
+per-task stream actions therefore cover both a one-message dispatch and every
+entry of a partial batch response; a whole-batch retry is represented by
+`DuplicateDelivery` after an accepted dispatch or `DropDispatch` before one.
 
 ## Checked safety claims
 
