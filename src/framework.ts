@@ -1,0 +1,393 @@
+import {
+  addMilliseconds,
+  executionEpoch,
+  normalizeThrownError,
+  scheduleVersion,
+  schedulerShard,
+  type ClaimedTask,
+  type ExecutionContext,
+  type PendingTask,
+  type TaskDefinition,
+  type TaskId,
+  type TaskOutcome,
+  type Timestamp,
+  type WorkerId,
+} from "./contracts.js";
+import {
+  calculateRetryDelayMs,
+  schedulerShardFor,
+  type Clock,
+  type IdGenerator,
+  type RandomSource,
+  type WorkerFrameworkConfiguration,
+} from "./config.js";
+import type { MetricSink } from "./metrics.js";
+import type { ReceivedWorkMessage, WorkQueue } from "./queue.js";
+import type {
+  ClaimResult,
+  DispatchLease,
+  NotClaimable,
+  SchedulerCandidate,
+  TaskRepository,
+} from "./repository.js";
+
+export type FrameworkMetricName =
+  | "ConditionalClaimRejected"
+  | "DispatchFailed"
+  | "DispatchPublished"
+  | "LeaseLost"
+  | "TaskCreated"
+  | "TaskFailed"
+  | "TaskRetryScheduled"
+  | "TaskSucceeded";
+
+export interface FrameworkDependencies<P, R, C> {
+  readonly clock: Clock;
+  readonly configuration: WorkerFrameworkConfiguration;
+  readonly idGenerator: IdGenerator;
+  readonly metrics: MetricSink;
+  readonly random: RandomSource;
+  readonly repository: TaskRepository<P, R, C>;
+  readonly taskDefinition: TaskDefinition<P, R, C>;
+  readonly workerId: WorkerId;
+  readonly workQueue: WorkQueue;
+}
+
+export interface CreateTaskRequest<P> {
+  readonly payload: P;
+  readonly taskId?: TaskId;
+}
+
+export interface InitialPublishResult {
+  readonly cleanupApplied: boolean;
+  readonly published: boolean;
+}
+
+export interface ReconcileReport {
+  readonly acquired: number;
+  readonly cleanupApplied: number;
+  readonly notAcquired: number;
+  readonly publishFailures: number;
+  readonly published: number;
+}
+
+interface MutableReconcileReport {
+  acquired: number;
+  cleanupApplied: number;
+  notAcquired: number;
+  publishFailures: number;
+  published: number;
+}
+
+export type WorkerRunResult =
+  | { readonly kind: "claim-not-available"; readonly reason: NotClaimable<unknown, unknown, unknown>["reason"] }
+  | { readonly kind: "queue-delete-failed" }
+  | { readonly kind: "lease-lost" }
+  | { readonly kind: "succeeded" }
+  | { readonly kind: "retry-scheduled" }
+  | { readonly kind: "failed" };
+
+function cleanupFor<P>(
+  task: PendingTask<P>,
+): DispatchLease {
+  if (task.scheduler === undefined || task.scheduler.reason !== "DISPATCH_WATCHDOG") {
+    throw new TypeError("Initial publish requires a pending task watchdog descriptor");
+  }
+
+  return {
+    expectedEpoch: task.executionEpoch,
+    expectedReason: task.scheduler.reason,
+    expectedState: task.state,
+    expectedVersion: task.scheduleVersion,
+    taskId: task.taskId,
+  };
+}
+
+export class WorkerFramework<P, R, C> {
+  private readonly dimensions: Readonly<Record<string, string>>;
+
+  public constructor(private readonly dependencies: FrameworkDependencies<P, R, C>) {
+    if (dependencies.configuration.taskType !== dependencies.taskDefinition.taskType) {
+      throw new TypeError("configuration.taskType must equal taskDefinition.taskType");
+    }
+
+    this.dimensions = { TaskType: String(dependencies.configuration.taskType) };
+  }
+
+  public async createTask(request: CreateTaskRequest<P>): Promise<PendingTask<P>> {
+    const now = this.dependencies.clock.now();
+    const taskId = request.taskId ?? this.dependencies.idGenerator.nextTaskId();
+    const task: PendingTask<P> = {
+      attempt: 0,
+      executionEpoch: executionEpoch(0),
+      failureCount: 0,
+      maxFailures: this.dependencies.configuration.maxFailures,
+      payload: request.payload,
+      recoveryCount: 0,
+      scheduleVersion: scheduleVersion(1),
+      scheduler: {
+        at: addMilliseconds(
+          now,
+          this.dependencies.configuration.dispatchWatchdogTimeoutMs,
+        ),
+        reason: "DISPATCH_WATCHDOG",
+        shard: schedulerShardFor(
+          taskId,
+          this.dependencies.configuration.schedulerShardCount,
+        ),
+      },
+      state: "PENDING",
+      taskId,
+      taskType: this.dependencies.configuration.taskType,
+    };
+    const created = await this.dependencies.repository.create(task);
+
+    if (created.kind === "created") {
+      await this.emit("TaskCreated");
+    }
+
+    if (created.task.state !== "PENDING") {
+      throw new Error("A duplicate task ID belongs to a non-pending task");
+    }
+
+    return created.task;
+  }
+
+  public async publishInitial(task: PendingTask<P>): Promise<InitialPublishResult> {
+    const cleanup = cleanupFor(task);
+
+    try {
+      await this.dependencies.workQueue.publish({ taskId: task.taskId });
+    } catch (error) {
+      await this.emit("DispatchFailed");
+      throw error;
+    }
+
+    const result = await this.dependencies.repository.clearSchedulerDescriptor(cleanup);
+    await this.emit("DispatchPublished");
+    return { cleanupApplied: result.cleared, published: true };
+  }
+
+  public async reconcileOnce(limitPerShard = 100): Promise<ReconcileReport> {
+    if (!Number.isSafeInteger(limitPerShard) || limitPerShard <= 0) {
+      throw new TypeError("limitPerShard must be a positive safe integer");
+    }
+
+    const report = {
+      acquired: 0,
+      cleanupApplied: 0,
+      notAcquired: 0,
+      publishFailures: 0,
+      published: 0,
+    };
+    const now = this.dependencies.clock.now();
+
+    for (let shard = 0; shard < this.dependencies.configuration.schedulerShardCount; shard += 1) {
+      for await (const candidate of this.dependencies.repository.listDue({
+        limit: limitPerShard,
+        now,
+        shard: schedulerShard(shard),
+      })) {
+        await this.reconcileCandidate(candidate, now, report);
+      }
+    }
+
+    return report;
+  }
+
+  public async runMessage(message: ReceivedWorkMessage): Promise<WorkerRunResult> {
+    const now = this.dependencies.clock.now();
+    const claim = await this.dependencies.repository.claim({
+      leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
+      now,
+      schedulerShard: schedulerShardFor(
+        message.taskId,
+        this.dependencies.configuration.schedulerShardCount,
+      ),
+      taskId: message.taskId,
+      workerId: this.dependencies.workerId,
+    });
+
+    if (claim.kind === "not-claimable") {
+      await this.deleteMessage(message);
+      await this.emit("ConditionalClaimRejected", { Reason: claim.reason });
+      return { kind: "claim-not-available", reason: claim.reason };
+    }
+
+    try {
+      await this.dependencies.workQueue.delete(message.receipt);
+    } catch {
+      return { kind: "queue-delete-failed" };
+    }
+
+    return this.executeClaim(claim.task);
+  }
+
+  private async deleteMessage(message: ReceivedWorkMessage): Promise<void> {
+    await this.dependencies.workQueue.delete(message.receipt);
+  }
+
+  private async emit(
+    name: FrameworkMetricName,
+    extraDimensions: Readonly<Record<string, string>> = {},
+  ): Promise<void> {
+    try {
+      await this.dependencies.metrics.emit({
+        dimensions: { ...this.dimensions, ...extraDimensions },
+        name,
+        unit: "Count",
+        value: 1,
+      });
+    } catch {
+      // Metrics are observational and must never compromise task correctness.
+    }
+  }
+
+  private async executeClaim(task: ClaimedTask<P, C>): Promise<WorkerRunResult> {
+    const abortController = new AbortController();
+    const context: ExecutionContext<P, C, R> = {
+      abortSignal: abortController.signal,
+      checkpoint: async (checkpoint) => {
+        const result = await this.dependencies.repository.checkpoint({
+          checkpoint,
+          epoch: task.executionEpoch,
+          now: this.dependencies.clock.now(),
+          taskId: task.taskId,
+          workerId: task.ownerId,
+        });
+        if (result.kind === "rejected") {
+          abortController.abort();
+          await this.emit("LeaseLost");
+        }
+        return result;
+      },
+      fencing: {
+        epoch: task.executionEpoch,
+        idempotencyKey: `${task.taskId}:${task.executionEpoch}`,
+        taskId: task.taskId,
+      },
+      heartbeat: async () => {
+        const result = await this.dependencies.repository.heartbeat({
+          epoch: task.executionEpoch,
+          leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
+          now: this.dependencies.clock.now(),
+          taskId: task.taskId,
+          workerId: task.ownerId,
+        });
+        if (result.kind === "rejected") {
+          abortController.abort();
+          await this.emit("LeaseLost");
+        }
+        return result;
+      },
+      task,
+    };
+
+    let outcome: TaskOutcome<R>;
+    try {
+      outcome = await this.dependencies.taskDefinition.handler(context);
+    } catch (error) {
+      outcome = { error: normalizeThrownError(error), kind: "retry" };
+    }
+
+    return this.persistOutcome(task, outcome);
+  }
+
+  private async persistOutcome(
+    task: ClaimedTask<P, C>,
+    outcome: TaskOutcome<R>,
+  ): Promise<WorkerRunResult> {
+    const command = {
+      epoch: task.executionEpoch,
+      now: this.dependencies.clock.now(),
+      taskId: task.taskId,
+      workerId: task.ownerId,
+    };
+
+    switch (outcome.kind) {
+      case "succeeded": {
+        const result = await this.dependencies.repository.complete({
+          ...command,
+          result: outcome.result,
+        });
+        if (result.kind === "rejected") {
+          await this.emit("LeaseLost");
+          return { kind: "lease-lost" };
+        }
+        await this.emit("TaskSucceeded");
+        return { kind: "succeeded" };
+      }
+      case "failed": {
+        const result = await this.dependencies.repository.fail({
+          ...command,
+          error: outcome.error,
+          retryDelayMs: 0,
+          retryable: false,
+        });
+        if (result.kind === "rejected") {
+          await this.emit("LeaseLost");
+          return { kind: "lease-lost" };
+        }
+        await this.emit("TaskFailed");
+        return { kind: "failed" };
+      }
+      case "retry": {
+        const delay = calculateRetryDelayMs(
+          task.failureCount + 1,
+          this.dependencies.configuration,
+          this.dependencies.random,
+        );
+        const result = await this.dependencies.repository.fail({
+          ...command,
+          error: outcome.error,
+          retryDelayMs: delay,
+          retryable: true,
+        });
+        if (result.kind === "rejected") {
+          await this.emit("LeaseLost");
+          return { kind: "lease-lost" };
+        }
+        if (result.kind === "failed") {
+          await this.emit("TaskFailed");
+          return { kind: "failed" };
+        }
+        await this.emit("TaskRetryScheduled");
+        return { kind: "retry-scheduled" };
+      }
+    }
+  }
+
+  private async reconcileCandidate(
+    candidate: SchedulerCandidate<P, R, C>,
+    now: Timestamp,
+    report: MutableReconcileReport,
+  ): Promise<void> {
+    const acquired = await this.dependencies.repository.acquireDispatchLease({
+      candidate,
+      dispatchLeaseDurationMs: this.dependencies.configuration.dispatchLeaseDurationMs,
+      now,
+    });
+    if (acquired.kind === "not-acquired") {
+      report.notAcquired += 1;
+      return;
+    }
+
+    report.acquired += 1;
+    try {
+      await this.dependencies.workQueue.publish({ taskId: acquired.lease.taskId });
+    } catch {
+      report.publishFailures += 1;
+      await this.emit("DispatchFailed");
+      return;
+    }
+
+    report.published += 1;
+    const cleared = await this.dependencies.repository.clearSchedulerDescriptor(
+      acquired.lease,
+    );
+    if (cleared.cleared) {
+      report.cleanupApplied += 1;
+    }
+    await this.emit("DispatchPublished");
+  }
+}

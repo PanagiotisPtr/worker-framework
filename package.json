@@ -38,6 +38,10 @@
     "@vitest/coverage-v8": "^3.2.4",
     "typescript": "^5.9.2",
     "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1117.0",
+    "@aws-sdk/client-sqs": "^3.1117.0",
+    "@aws-sdk/lib-dynamodb": "^3.1117.0"
   }
 }
-

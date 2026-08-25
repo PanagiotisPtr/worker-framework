@@ -1,0 +1,232 @@
+export type JsonPrimitive = boolean | null | number | string;
+export type JsonArray = readonly JsonValue[];
+export interface JsonObject {
+  readonly [key: string]: JsonValue;
+}
+export type JsonValue = JsonArray | JsonObject | JsonPrimitive;
+
+declare const brand: unique symbol;
+export type Brand<T, Name extends string> = T & { readonly [brand]: Name };
+
+function requireNonEmptyString<Name extends string>(
+  value: string,
+  name: Name,
+): Brand<string, Name> {
+  if (value.trim().length === 0) {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+
+  return value as Brand<string, Name>;
+}
+
+function requireSafeNonNegativeInteger<Name extends string>(
+  value: number,
+  name: Name,
+): Brand<number, Name> {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${name} must be a safe non-negative integer`);
+  }
+
+  return value as Brand<number, Name>;
+}
+
+export type TaskId = Brand<string, "TaskId">;
+export type TaskType = Brand<string, "TaskType">;
+export type WorkerId = Brand<string, "WorkerId">;
+export type QueueReceipt = Brand<string, "QueueReceipt">;
+export type ExecutionEpoch = Brand<number, "ExecutionEpoch">;
+export type ScheduleVersion = Brand<number, "ScheduleVersion">;
+export type SchedulerShard = Brand<number, "SchedulerShard">;
+export type Timestamp = Brand<number, "Timestamp">;
+
+export const taskId = (value: string): TaskId => requireNonEmptyString(value, "TaskId");
+export const taskType = (value: string): TaskType => requireNonEmptyString(value, "TaskType");
+export const workerId = (value: string): WorkerId => requireNonEmptyString(value, "WorkerId");
+export const queueReceipt = (value: string): QueueReceipt =>
+  requireNonEmptyString(value, "QueueReceipt");
+export const executionEpoch = (value: number): ExecutionEpoch =>
+  requireSafeNonNegativeInteger(value, "ExecutionEpoch");
+export const scheduleVersion = (value: number): ScheduleVersion =>
+  requireSafeNonNegativeInteger(value, "ScheduleVersion");
+export const schedulerShard = (value: number): SchedulerShard =>
+  requireSafeNonNegativeInteger(value, "SchedulerShard");
+export const timestamp = (value: number): Timestamp =>
+  requireSafeNonNegativeInteger(value, "Timestamp");
+
+export const timestampValue = (value: Timestamp): number => value;
+export const epochValue = (value: ExecutionEpoch): number => value;
+export const versionValue = (value: ScheduleVersion): number => value;
+
+export function addMilliseconds(start: Timestamp, durationMs: number): Timestamp {
+  if (!Number.isSafeInteger(durationMs) || durationMs < 0) {
+    throw new TypeError("durationMs must be a safe non-negative integer");
+  }
+
+  return timestamp(timestampValue(start) + durationMs);
+}
+
+export interface DecodeSuccess<T> {
+  readonly ok: true;
+  readonly value: T;
+}
+
+export interface DecodeFailure {
+  readonly ok: false;
+  readonly error: string;
+}
+
+export type DecodeResult<T> = DecodeFailure | DecodeSuccess<T>;
+
+export interface Codec<T> {
+  readonly decode: (value: JsonValue) => DecodeResult<T>;
+  readonly encode: (value: T) => JsonValue;
+}
+
+export interface TaskError {
+  readonly code: string;
+  readonly details?: JsonObject;
+  readonly message: string;
+}
+
+export type TaskState = "FAILED" | "PENDING" | "RETRY_WAIT" | "RUNNING" | "SUCCEEDED";
+export type SchedulerReason = "DISPATCH_WATCHDOG" | "LEASE_EXPIRY" | "RETRY";
+
+export interface SchedulerDescriptor {
+  readonly at: Timestamp;
+  readonly reason: SchedulerReason;
+  readonly shard: SchedulerShard;
+}
+
+export interface BaseTask<P> {
+  readonly attempt: number;
+  readonly executionEpoch: ExecutionEpoch;
+  readonly failureCount: number;
+  readonly maxFailures: number;
+  readonly payload: P;
+  readonly recoveryCount: number;
+  readonly scheduleVersion: ScheduleVersion;
+  readonly taskId: TaskId;
+  readonly taskType: TaskType;
+}
+
+export interface PendingTask<P> extends BaseTask<P> {
+  readonly scheduler?: SchedulerDescriptor;
+  readonly state: "PENDING";
+}
+
+export interface RunningTask<P, C> extends BaseTask<P> {
+  readonly checkpoint?: C;
+  readonly leaseExpiresAt: Timestamp;
+  readonly ownerId: WorkerId;
+  readonly scheduler?: SchedulerDescriptor;
+  readonly state: "RUNNING";
+}
+
+export interface RetryWaitingTask<P, C> extends BaseTask<P> {
+  readonly checkpoint?: C;
+  readonly nextAttemptAt: Timestamp;
+  readonly scheduler?: SchedulerDescriptor;
+  readonly state: "RETRY_WAIT";
+}
+
+export interface SucceededTask<P, R> extends BaseTask<P> {
+  readonly result: R;
+  readonly state: "SUCCEEDED";
+}
+
+export interface FailedTask<P> extends BaseTask<P> {
+  readonly lastError: TaskError;
+  readonly state: "FAILED";
+}
+
+export type Task<P, R, C> =
+  | FailedTask<P>
+  | PendingTask<P>
+  | RetryWaitingTask<P, C>
+  | RunningTask<P, C>
+  | SucceededTask<P, R>;
+
+export interface ClaimedTask<P, C> extends RunningTask<P, C> {
+  readonly scheduler: SchedulerDescriptor;
+}
+
+export interface TaskOutcomeSuccess<R> {
+  readonly kind: "succeeded";
+  readonly result: R;
+}
+
+export interface TaskOutcomeRetry {
+  readonly error: TaskError;
+  readonly kind: "retry";
+}
+
+export interface TaskOutcomeFailure {
+  readonly error: TaskError;
+  readonly kind: "failed";
+}
+
+export type TaskOutcome<R> = TaskOutcomeFailure | TaskOutcomeRetry | TaskOutcomeSuccess<R>;
+
+export interface TaskDefinition<P, R, C> {
+  readonly checkpointCodec?: Codec<C>;
+  readonly handler: TaskHandler<P, R, C>;
+  readonly payloadCodec: Codec<P>;
+  readonly resultCodec: Codec<R>;
+  readonly taskType: TaskType;
+}
+
+export interface ExecutionContext<P, C, R = unknown> {
+  readonly abortSignal: AbortSignal;
+  readonly checkpoint: (value: C) => Promise<FencedWriteResult<P, C, R>>;
+  readonly fencing: Readonly<{
+    readonly epoch: ExecutionEpoch;
+    readonly idempotencyKey: string;
+    readonly taskId: TaskId;
+  }>;
+  readonly heartbeat: () => Promise<HeartbeatResult<P, C, R>>;
+  readonly task: ClaimedTask<P, C>;
+}
+
+export type TaskHandler<P, R, C> = (
+  context: ExecutionContext<P, C, R>,
+) => Promise<TaskOutcome<R>>;
+
+export interface FencedWriteApplied<P, C> {
+  readonly kind: "applied";
+  readonly task: RunningTask<P, C>;
+}
+
+export interface FencedWriteRejected<P, R, C> {
+  readonly kind: "rejected";
+  readonly task: Task<P, R, C> | undefined;
+}
+
+export type FencedWriteResult<P, C, R = unknown> =
+  | FencedWriteApplied<P, C>
+  | FencedWriteRejected<P, R, C>;
+
+export type HeartbeatResult<P, C, R = unknown> = FencedWriteResult<P, C, R>;
+
+export function hasScheduler<P, R, C>(
+  task: Task<P, R, C>,
+): task is Task<P, R, C> & { readonly scheduler: SchedulerDescriptor } {
+  return "scheduler" in task && task.scheduler !== undefined;
+}
+
+export function isTerminal<P, R, C>(task: Task<P, R, C>): task is FailedTask<P> | SucceededTask<P, R> {
+  return task.state === "FAILED" || task.state === "SUCCEEDED";
+}
+
+export function normalizeThrownError(error: unknown): TaskError {
+  if (error instanceof Error) {
+    return {
+      code: "UNHANDLED_EXCEPTION",
+      message: error.message,
+    };
+  }
+
+  return {
+    code: "UNHANDLED_THROW",
+    message: typeof error === "string" ? error : "Task handler threw a non-Error value",
+  };
+}
