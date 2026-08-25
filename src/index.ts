@@ -12,5 +12,6 @@ export * from "./aws/dynamodb-task-document-codec.js";
 export * from "./aws/runtime.js";
 export * from "./aws/sqs-work-queue.js";
 export * from "./lambda/metrics.js";
+export * from "./lambda/dynamodb-stream.js";
 export * from "./lambda/scheduled.js";
 export * from "./lambda/sqs.js";

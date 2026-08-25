@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import { taskId, type TaskDefinition, type TaskId, type WorkerId } from "./contracts.js";
+import {
+  taskId,
+  type PendingTask,
+  type TaskDefinition,
+  type TaskId,
+  type WorkerId,
+} from "./contracts.js";
 import {
   mathRandomSource,
   systemClock,
@@ -13,6 +19,7 @@ import {
   type CreateTaskRequest,
   type EnqueueTaskResult,
   type FrameworkDependencies,
+  type InitialBatchPublishResult,
   type ReconcileReport,
   type WorkerRunResult,
   WorkerFramework,
@@ -26,7 +33,16 @@ export interface EnqueueOptions {
 }
 
 export interface TaskClient<P> {
+  /** Persists a task and leaves its initial notification to a stream dispatcher. */
+  readonly create: (payload: P, options?: EnqueueOptions) => Promise<PendingTask<P>>;
   readonly enqueue: (payload: P, options?: EnqueueOptions) => Promise<EnqueueTaskResult<P>>;
+}
+
+/** Role used by a durable change-data-capture source after task creation. */
+export interface InitialTaskDispatcher<P> {
+  readonly dispatch: (
+    tasks: readonly PendingTask<P>[],
+  ) => Promise<readonly InitialBatchPublishResult[]>;
 }
 
 export interface WorkerExecutor {
@@ -42,6 +58,7 @@ export interface Reconciler {
 
 export interface WorkerRuntime<P, R, C> {
   readonly client: TaskClient<P>;
+  readonly initialDispatcher: InitialTaskDispatcher<P>;
   readonly reconciler: Reconciler;
   readonly worker: WorkerExecutor;
 }
@@ -88,11 +105,19 @@ export function createWorkerRuntime<P, R, C>(
   const framework = new WorkerFramework(frameworkDependencies(dependencies));
   return {
     client: {
+      create: async (payload, options) =>
+        framework.createTask({
+          ...(options?.taskId === undefined ? {} : { taskId: options.taskId }),
+          payload,
+        } satisfies CreateTaskRequest<P>),
       enqueue: async (payload, options) =>
         framework.enqueueTask({
           ...(options?.taskId === undefined ? {} : { taskId: options.taskId }),
           payload,
         } satisfies CreateTaskRequest<P>),
+    },
+    initialDispatcher: {
+      dispatch: async (tasks) => framework.publishInitialBatch(tasks),
     },
     reconciler: {
       reconcileOnce: async (limitPerShard) => framework.reconcileOnce(limitPerShard),

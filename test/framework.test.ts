@@ -14,6 +14,8 @@ import {
   workerId,
   WorkerFramework,
   type Clock,
+  type BatchPublishOutcome,
+  type BatchWorkQueue,
   type CompleteCommand,
   type DispatchLeaseAcquireInput,
   type DispatchLeaseResult,
@@ -63,6 +65,24 @@ class RecordingQueue implements WorkQueue {
   public async *receive(): AsyncIterable<ReceivedWorkMessage> {
     return;
   }
+}
+
+class BatchRecordingQueue extends RecordingQueue implements BatchWorkQueue {
+  public batchFailure = false;
+  public batchOutcomes: readonly BatchPublishOutcome[] = [];
+  public readonly batches: string[][] = [];
+
+  public readonly publishBatch = async (
+    notifications: readonly { readonly taskId: ReturnType<typeof taskId> }[],
+  ): Promise<readonly BatchPublishOutcome[]> => {
+    if (this.batchFailure) {
+      throw new Error("batch publish failed");
+    }
+    this.batches.push(notifications.map((notification) => String(notification.taskId)));
+    return this.batchOutcomes.length === 0
+      ? notifications.map(() => ({ kind: "published" as const }))
+      : this.batchOutcomes;
+  };
 }
 
 class RecordingMetrics implements MetricSink {
@@ -119,6 +139,14 @@ class NotAcquiringRepository extends InMemoryTaskRepository<Payload, Result, Che
     _input: DispatchLeaseAcquireInput<Payload, Result, Checkpoint>,
   ): Promise<DispatchLeaseResult<Payload, Result, Checkpoint>> {
     return { kind: "not-acquired" };
+  }
+}
+
+class CleanupFailingRepository extends InMemoryTaskRepository<Payload, Result, Checkpoint> {
+  public override async clearSchedulerDescriptor(
+    _input: import("../src/index.js").DispatchLease,
+  ): Promise<import("../src/index.js").SchedulerCleanupResult<Payload, Result, Checkpoint>> {
+    throw new Error("cleanup unavailable");
   }
 }
 
@@ -256,6 +284,62 @@ describe("WorkerFramework", () => {
     await expect(subject.service.publishInitial(created)).rejects.toThrow("publish failed");
     const stored = await subject.repository.get(created.taskId);
     expect(stored === undefined ? undefined : hasScheduler(stored)).toBe(true);
+  });
+
+  it("batch-publishes initial tasks with per-entry outcomes and watchdog recovery", async () => {
+    const queue = new BatchRecordingQueue();
+    const subject = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { queue },
+    );
+    await expect(subject.service.publishInitialBatch([])).resolves.toEqual([]);
+
+    const first = await subject.service.createTask({ payload: { value: "one" }, taskId: taskId("one") });
+    const second = await subject.service.createTask({ payload: { value: "two" }, taskId: taskId("two") });
+    queue.batchOutcomes = [{ kind: "published" }, { kind: "failed" }];
+    await expect(subject.service.publishInitialBatch([first, second])).resolves.toEqual([
+      { cleanupApplied: true, published: true, taskId: taskId("one") },
+      { cleanupApplied: false, published: false, taskId: taskId("two") },
+    ]);
+    expect(queue.batches).toEqual([["one", "two"]]);
+    expect(hasScheduler((await subject.repository.get(taskId("one")))!)).toBe(false);
+    expect(hasScheduler((await subject.repository.get(taskId("two")))!)).toBe(true);
+
+    queue.batchOutcomes = [{ kind: "published" }];
+    await expect(subject.service.publishInitialBatch([second, second])).rejects.toThrow("outcome count");
+
+    queue.batchOutcomes = [{ kind: "not-a-result" }, { kind: "published" }] as unknown as readonly BatchPublishOutcome[];
+    await expect(subject.service.publishInitialBatch([second, second])).rejects.toThrow("invalid publication");
+
+    queue.batchFailure = true;
+    await expect(subject.service.publishInitialBatch([second])).rejects.toThrow("batch publish failed");
+
+    const fallback = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const fallbackTask = await fallback.service.createTask({ payload: { value: "fallback" } });
+    await expect(fallback.service.publishInitialBatch([fallbackTask])).resolves.toEqual([
+      { cleanupApplied: true, published: true, taskId: fallbackTask.taskId },
+    ]);
+    const failedFallback = await fallback.service.createTask({
+      payload: { value: "failed" },
+      taskId: taskId("failed-fallback"),
+    });
+    fallback.queue.publishFailure = true;
+    await expect(fallback.service.publishInitialBatch([failedFallback])).resolves.toEqual([
+      { cleanupApplied: false, published: false, taskId: failedFallback.taskId },
+    ]);
+
+    const cleanupFailure = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { repository: new CleanupFailingRepository() },
+    );
+    const cleanupTask = await cleanupFailure.service.createTask({ payload: { value: "cleanup" } });
+    await expect(cleanupFailure.service.publishInitial(cleanupTask)).resolves.toEqual({
+      cleanupApplied: false,
+      published: true,
+    });
+    expect((cleanupFailure.metrics as RecordingMetrics).events.map((event) => event.name)).toContain(
+      "DispatchCleanupFailed",
+    );
   });
 
   it("reconciles due descriptors across shards and handles publish failures", async () => {

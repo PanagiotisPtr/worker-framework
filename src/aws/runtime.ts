@@ -11,11 +11,22 @@ export interface AwsWorkerRuntimeDependencies<P, R, C>
   readonly taskDocumentCodec?: DynamoTaskDocumentCodec<P, R, C>;
 }
 
+/**
+ * The normal runtime plus the codec used to decode its DynamoDB Stream image.
+ * Exposing the exact codec keeps the stream dispatcher and repository at one
+ * persistence boundary, including any explicit migration adapter.
+ */
+export interface AwsWorkerRuntime<P, R, C> extends WorkerRuntime<P, R, C> {
+  readonly taskDocumentCodec: DynamoTaskDocumentCodec<P, R, C>;
+}
+
 /** Wires the standard DynamoDB and SQS adapters into the high-level runtime. */
 export function createAwsWorkerRuntime<P, R, C>(
   dependencies: AwsWorkerRuntimeDependencies<P, R, C>,
-): WorkerRuntime<P, R, C> {
-  return createWorkerRuntime({
+): AwsWorkerRuntime<P, R, C> {
+  const taskDocumentCodec =
+    dependencies.taskDocumentCodec ?? createDynamoTaskDocumentCodec(dependencies.task);
+  const runtime = createWorkerRuntime({
     ...(dependencies.clock === undefined ? {} : { clock: dependencies.clock }),
     configuration: dependencies.configuration,
     ...(dependencies.idGenerator === undefined
@@ -25,7 +36,7 @@ export function createAwsWorkerRuntime<P, R, C>(
     ...(dependencies.random === undefined ? {} : { random: dependencies.random }),
     repository: new DynamoDbTaskRepository(
       dependencies.dynamoClient,
-      dependencies.taskDocumentCodec ?? createDynamoTaskDocumentCodec(dependencies.task),
+      taskDocumentCodec,
       {
         schedulerIndexName: dependencies.configuration.schedulerIndexName,
         tableName: dependencies.configuration.tableName,
@@ -37,4 +48,5 @@ export function createAwsWorkerRuntime<P, R, C>(
       queueUrl: dependencies.configuration.queueUrl,
     }),
   });
+  return { ...runtime, taskDocumentCodec };
 }

@@ -22,7 +22,7 @@ import {
   type WorkerFrameworkConfiguration,
 } from "./config.js";
 import type { MetricSink } from "./metrics.js";
-import type { ReceivedWorkMessage, WorkQueue } from "./queue.js";
+import type { BatchWorkQueue, ReceivedWorkMessage, WorkQueue } from "./queue.js";
 import type {
   ClaimResult,
   DispatchLease,
@@ -33,6 +33,7 @@ import type {
 
 export type FrameworkMetricName =
   | "ConditionalClaimRejected"
+  | "DispatchCleanupFailed"
   | "DispatchFailed"
   | "DispatchPublished"
   | "LeaseLost"
@@ -61,6 +62,11 @@ export interface CreateTaskRequest<P> {
 export interface InitialPublishResult {
   readonly cleanupApplied: boolean;
   readonly published: boolean;
+}
+
+/** The result for the task at the matching index of publishInitialBatch(). */
+export interface InitialBatchPublishResult extends InitialPublishResult {
+  readonly taskId: TaskId;
 }
 
 export interface EnqueueTaskResult<P> extends InitialPublishResult {
@@ -106,6 +112,10 @@ function cleanupFor<P>(
     expectedVersion: task.scheduleVersion,
     taskId: task.taskId,
   };
+}
+
+function hasBatchPublishing(queue: WorkQueue): queue is BatchWorkQueue {
+  return "publishBatch" in queue && typeof queue.publishBatch === "function";
 }
 
 export class WorkerFramework<P, R, C> {
@@ -206,9 +216,76 @@ export class WorkerFramework<P, R, C> {
       throw error;
     }
 
-    const result = await this.dependencies.repository.clearSchedulerDescriptor(cleanup);
+    return this.cleanupPublishedInitial(cleanup);
+  }
+
+  /**
+   * Publishes several freshly-created tasks efficiently when the configured
+   * queue supports per-entry batch outcomes.  A queue acceptance is durable
+   * success even if watchdog cleanup later fails: the sparse scheduler GSI
+   * deliberately remains as a fenced recovery mechanism.
+   */
+  public async publishInitialBatch(
+    tasks: readonly PendingTask<P>[],
+  ): Promise<readonly InitialBatchPublishResult[]> {
+    if (tasks.length === 0) {
+      return [];
+    }
+
+    const entries = tasks.map((task) => ({ cleanup: cleanupFor(task), task }));
+    if (!hasBatchPublishing(this.dependencies.workQueue)) {
+      return Promise.all(
+        entries.map(async ({ cleanup, task }) => {
+          try {
+            await this.dependencies.workQueue.publish({ taskId: task.taskId });
+          } catch {
+            await this.emit("DispatchFailed");
+            return { cleanupApplied: false, published: false, taskId: task.taskId };
+          }
+          return this.withTaskId(task.taskId, this.cleanupPublishedInitial(cleanup));
+        }),
+      );
+    }
+
+    const outcomes = await this.dependencies.workQueue.publishBatch(
+      entries.map(({ task }) => ({ taskId: task.taskId })),
+    );
+    if (outcomes.length !== tasks.length) {
+      throw new Error("batch queue returned an outcome count different from its request");
+    }
+
+    return Promise.all(
+      entries.map(async ({ cleanup, task }, index) => {
+        const outcome = outcomes[index];
+        if (outcome?.kind === "failed") {
+          await this.emit("DispatchFailed");
+          return { cleanupApplied: false, published: false, taskId: task.taskId };
+        }
+        if (outcome?.kind !== "published") {
+          throw new Error("batch queue returned an invalid publication outcome");
+        }
+        return this.withTaskId(task.taskId, this.cleanupPublishedInitial(cleanup));
+      }),
+    );
+  }
+
+  private async withTaskId(
+    taskId: TaskId,
+    publication: Promise<InitialPublishResult>,
+  ): Promise<InitialBatchPublishResult> {
+    return { ...(await publication), taskId };
+  }
+
+  private async cleanupPublishedInitial(cleanup: DispatchLease): Promise<InitialPublishResult> {
+    let cleanupApplied = false;
+    try {
+      const result = await this.dependencies.repository.clearSchedulerDescriptor(cleanup);
+      cleanupApplied = result.cleared;
+    } catch {
+      await this.emit("DispatchCleanupFailed");
+    }
     await this.emit("DispatchPublished");
-    return { cleanupApplied: result.cleared, published: true };
+    return { cleanupApplied, published: true };
   }
 
   public async reconcileOnce(limitPerShard = 100): Promise<ReconcileReport> {

@@ -202,6 +202,19 @@ describe("developer experience facades", () => {
     expect(duplicate).toMatchObject({ created: false, published: false });
     expect(queue.published).toEqual(["generated"]);
 
+    const streamTask = await runtime.client.create(
+      { value: "stream" },
+      { taskId: taskId("stream") },
+    );
+    expect(queue.published).toEqual(["generated"]);
+    await expect(runtime.initialDispatcher.dispatch([streamTask])).resolves.toEqual([
+      { cleanupApplied: true, published: true, taskId: taskId("stream") },
+    ]);
+    expect(queue.published).toEqual(["generated", "stream"]);
+    await expect(runtime.client.create({ value: "stream-default" })).resolves.toMatchObject({
+      state: "PENDING",
+    });
+
     await expect(
       runtime.worker.processMessage({ receipt: queueReceipt("receipt"), taskId: taskId("generated") }),
     ).resolves.toEqual({ kind: "succeeded" });
@@ -362,6 +375,7 @@ describe("developer experience facades", () => {
       created: true,
       published: true,
     });
+    expect(runtime.taskDocumentCodec).toBe(codec);
 
     expect(
       createAwsWorkerRuntime({

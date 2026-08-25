@@ -4,6 +4,11 @@ export interface WorkNotification {
   readonly taskId: TaskId;
 }
 
+/** The outcome at the matching index of a batch publication request. */
+export type BatchPublishOutcome =
+  | { readonly kind: "published" }
+  | { readonly kind: "failed" };
+
 export class WorkNotificationFormatError extends Error {
   public constructor(message: string) {
     super(message);
@@ -57,4 +62,15 @@ export interface WorkQueue {
   readonly delete: (receipt: QueueReceipt) => Promise<void>;
   readonly publish: (notification: WorkNotification) => Promise<void>;
   readonly receive: (options: ReceiveOptions) => AsyncIterable<ReceivedWorkMessage>;
+}
+
+/**
+ * Optional capability for transports that can atomically submit several
+ * notifications while still reporting success for each entry.  The result is
+ * positional so callers retain the exact relationship to their source event.
+ */
+export interface BatchWorkQueue extends WorkQueue {
+  readonly publishBatch: (
+    notifications: readonly WorkNotification[],
+  ) => Promise<readonly BatchPublishOutcome[]>;
 }
