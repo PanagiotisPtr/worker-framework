@@ -1,5 +1,5 @@
 {
-  "name": "worker-framework",
+  "name": "@embedded-video/worker-framework",
   "version": "0.1.0",
   "description": "A type-safe DynamoDB/SQS worker framework with fenced execution.",
   "type": "module",
@@ -21,6 +21,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "vitest run --coverage",
     "test:watch": "vitest",

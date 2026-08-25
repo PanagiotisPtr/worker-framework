@@ -1,0 +1,78 @@
+version: 0.2
+
+# Verify, then publish to CodeArtifact if the version is new.
+#
+# The version gate is what makes this pipeline safe to re-run. CodeArtifact, like npm, refuses to
+# overwrite a published version — so without the check, every push that did not bump the version
+# would fail the build with a conflict, and the pipeline would be red for reasons that have
+# nothing to do with the code. With it, "did the version change" is the only thing that decides
+# whether consumers see anything new.
+
+env:
+  variables:
+    NPM_CONFIG_FUND: "false"
+    NPM_CONFIG_AUDIT: "false"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+
+  pre_build:
+    commands:
+      - set -euo pipefail
+      - export PACKAGE_NAME="$(node -p "require('./package.json').name")"
+      - export PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+      - echo "$PACKAGE_NAME@$PACKAGE_VERSION"
+
+  build:
+    commands:
+      - set -euo pipefail
+
+      # Verify before publishing. A kit is consumed by every service, so a broken one is broken
+      # everywhere at once — this is the last point at which that is cheap to catch.
+
+      # `codeartifact login` writes the registry and a bearer token into ~/.npmrc. The token is
+      # short-lived and scoped to this build's role, so nothing durable exists to leak.
+      - |
+        aws codeartifact login \
+          --tool npm \
+          --domain "$CODEARTIFACT_DOMAIN" \
+          --domain-owner "$CODEARTIFACT_OWNER" \
+          --repository "$CODEARTIFACT_REPOSITORY" \
+          --namespace @embedded-video
+
+      # After the login, so that adding an @embedded-video dependency to this kit later does not
+      # break the install with E401 the way it did in ev-job-queue.
+      - npm ci --prefer-offline --no-progress
+      - npm run typecheck
+      - npm test
+
+      - |
+        if aws codeartifact describe-package-version \
+             --domain "$CODEARTIFACT_DOMAIN" \
+             --domain-owner "$CODEARTIFACT_OWNER" \
+             --repository "$CODEARTIFACT_REPOSITORY" \
+             --format npm \
+             --namespace embedded-video \
+             --package "${PACKAGE_NAME#@embedded-video/}" \
+             --package-version "$PACKAGE_VERSION" >/dev/null 2>&1; then
+          echo "$PACKAGE_NAME@$PACKAGE_VERSION is already published — nothing to do."
+          echo "Bump the version in package.json to publish a change."
+        else
+          # `private: true` in package.json is what stops an accidental `npm publish` reaching
+          # npmjs from a laptop. It also stops this one, so it is cleared here — in the artifact
+          # only, never in the repository, where it is a deliberate guard.
+          node -e "
+            const fs = require('node:fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            delete pkg.private;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          "
+          npm publish
+          echo "published $PACKAGE_NAME@$PACKAGE_VERSION"
+        fi
+
+cache:
+  paths:
+    - '/root/.npm/**/*'

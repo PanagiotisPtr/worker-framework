@@ -73,7 +73,7 @@ import {
   taskId,
   workerFrameworkConfigurationFromEnvironment,
   workerId,
-} from "worker-framework";
+} from "@embedded-video/worker-framework";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { SQSClient } from "@aws-sdk/client-sqs";
@@ -219,7 +219,7 @@ import {
   createLambdaSqsHandler,
   createScheduledReconcilerHandler,
   workerId,
-} from "worker-framework";
+} from "@embedded-video/worker-framework";
 
 function runtime(invocationId: string) {
   return createAwsWorkerRuntime({

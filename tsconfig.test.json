@@ -6,7 +6,7 @@
     "declarationMap": false,
     "noEmit": true,
     "paths": {
-      "worker-framework": ["./src/index.ts"]
+      "@embedded-video/worker-framework": ["./src/index.ts"]
     },
     "rootDir": "."
   },

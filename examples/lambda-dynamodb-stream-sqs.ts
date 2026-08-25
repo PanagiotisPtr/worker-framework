@@ -27,7 +27,7 @@ import {
   type LambdaDynamoDbStreamBatchResponse,
   type LambdaSqsBatchResponse,
   type LambdaSqsEvent,
-} from "worker-framework";
+} from "@embedded-video/worker-framework";
 
 interface EmailPayload {
   readonly recipientIds: readonly string[];
