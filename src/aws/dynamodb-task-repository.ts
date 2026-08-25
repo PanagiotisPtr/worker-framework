@@ -12,6 +12,7 @@ import {
   timestampValue,
   type FencedWriteResult,
   type PendingTask,
+  type RunningTask,
   type Task,
   type TaskId,
 } from "../contracts.js";
@@ -88,8 +89,8 @@ function conditionFor<P, R, C>(task: Task<P, R, C>): {
   };
 }
 
-function runningCondition<P, R, C>(
-  task: Task<P, R, C>,
+function runningCondition<P, C>(
+  task: RunningTask<P, C>,
   now: import("../contracts.js").Timestamp,
 ): {
   readonly ConditionExpression: string;
@@ -107,7 +108,7 @@ function runningCondition<P, R, C>(
     ExpressionAttributeValues: {
       ...condition.ExpressionAttributeValues,
       ":now": timestampValue(now),
-      ":owner": task.state === "RUNNING" ? task.ownerId : "",
+      ":owner": task.ownerId,
     },
   };
 }
@@ -127,9 +128,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
   }
 
   public async acquireDispatchLease(
-    input: DispatchLeaseAcquireInput,
-  ): Promise<DispatchLeaseResult> {
-    const previous = input.candidate.task as Task<P, R, C>;
+    input: DispatchLeaseAcquireInput<P, R, C>,
+  ): Promise<DispatchLeaseResult<P, R, C>> {
+    const previous = input.candidate.task;
     if (!hasScheduler(previous)) {
       return { kind: "not-acquired" };
     }
@@ -140,8 +141,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated === undefined || !(await this.persist(previous, updated, conditionFor(previous)))) {
+    if (!(await this.persist(previous, result.task, conditionFor(previous)))) {
       return { kind: "not-acquired" };
     }
     return result;
@@ -154,6 +154,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     if (previous === undefined) {
       return { kind: "rejected", task: undefined };
     }
+    if (previous.state !== "RUNNING") {
+      return { kind: "rejected", task: previous };
+    }
 
     const simulated = new InMemoryTaskRepository<P, R, C>([previous]);
     const result = await simulated.checkpoint(input);
@@ -161,8 +164,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated === undefined || !(await this.persist(previous, updated, runningCondition(previous, input.now)))) {
+    if (!(await this.persist(previous, result.task, runningCondition(previous, input.now)))) {
       return { kind: "rejected", task: await this.get(input.taskId) };
     }
     return { kind: "applied", task: result.task };
@@ -180,8 +182,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated !== undefined && (await this.persist(previous, updated, conditionFor(previous)))) {
+    if (await this.persist(previous, result.task, conditionFor(previous))) {
       return result;
     }
     return this.notClaimableAfterConflict(input.taskId, input.now);
@@ -189,7 +190,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
 
   public async clearSchedulerDescriptor(
     input: DispatchLease,
-  ): Promise<SchedulerCleanupResult> {
+  ): Promise<SchedulerCleanupResult<P, R, C>> {
     const previous = await this.get(input.taskId);
     if (previous === undefined) {
       return { cleared: false };
@@ -201,11 +202,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    return {
-      cleared:
-        updated !== undefined && (await this.persist(previous, updated, conditionFor(previous))),
-    };
+    return (await this.persist(previous, result.task, conditionFor(previous)))
+      ? result
+      : { cleared: false };
   }
 
   public async complete(
@@ -218,6 +217,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     if (previous === undefined) {
       return { kind: "rejected", task: undefined };
     }
+    if (previous.state !== "RUNNING") {
+      return { kind: "rejected", task: previous };
+    }
 
     const simulated = new InMemoryTaskRepository<P, R, C>([previous]);
     const result = await simulated.complete(input);
@@ -225,8 +227,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated !== undefined && (await this.persist(previous, updated, runningCondition(previous, input.now)))) {
+    if (await this.persist(previous, result.task, runningCondition(previous, input.now))) {
       return result;
     }
     return { kind: "rejected", task: await this.get(input.taskId) };
@@ -260,6 +261,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     if (previous === undefined) {
       return { kind: "rejected", task: undefined };
     }
+    if (previous.state !== "RUNNING") {
+      return { kind: "rejected", task: previous };
+    }
 
     const simulated = new InMemoryTaskRepository<P, R, C>([previous]);
     const result = await simulated.fail(input);
@@ -267,8 +271,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated !== undefined && (await this.persist(previous, updated, runningCondition(previous, input.now)))) {
+    if (await this.persist(previous, result.task, runningCondition(previous, input.now))) {
       return result;
     }
     return { kind: "rejected", task: await this.get(input.taskId) };
@@ -294,6 +297,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     if (previous === undefined) {
       return { kind: "rejected", task: undefined };
     }
+    if (previous.state !== "RUNNING") {
+      return { kind: "rejected", task: previous };
+    }
 
     const simulated = new InMemoryTaskRepository<P, R, C>([previous]);
     const result = await simulated.heartbeat(input);
@@ -301,8 +307,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return result;
     }
 
-    const updated = await simulated.get(previous.taskId);
-    if (updated !== undefined && (await this.persist(previous, updated, runningCondition(previous, input.now)))) {
+    if (await this.persist(previous, result.task, runningCondition(previous, input.now))) {
       return result;
     }
     return { kind: "rejected", task: await this.get(input.taskId) };
@@ -311,7 +316,12 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
   public async *listDue(
     query: DueQuery,
   ): AsyncIterable<SchedulerCandidate<P, R, C>> {
+    if (!Number.isSafeInteger(query.limit) || query.limit <= 0) {
+      throw new TypeError("DueQuery.limit must be a positive safe integer");
+    }
+
     let exclusiveStartKey: Record<string, unknown> | undefined;
+    let remaining = query.limit;
     do {
       const response = await this.client.send(
         new QueryCommand({
@@ -325,7 +335,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
           },
           IndexName: this.configuration.schedulerIndexName,
           KeyConditionExpression: "#schedulerShard = :shard AND #schedulerAt <= :now",
-          Limit: query.limit,
+          Limit: remaining,
           ExclusiveStartKey: exclusiveStartKey,
           TableName: this.configuration.tableName,
         }),
@@ -334,10 +344,14 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
         const task = this.codec.decode(item as Record<string, unknown>);
         if (hasScheduler(task)) {
           yield { scheduler: task.scheduler, task };
+          remaining -= 1;
+          if (remaining === 0) {
+            return;
+          }
         }
       }
       exclusiveStartKey = response.LastEvaluatedKey as Record<string, unknown> | undefined;
-    } while (exclusiveStartKey !== undefined);
+    } while (exclusiveStartKey !== undefined && remaining > 0);
   }
 
   private async notClaimableAfterConflict(
@@ -365,10 +379,9 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       case "RUNNING":
         return {
           kind: "not-claimable",
-          reason:
-            timestampValue(current.leaseExpiresAt) > timestampValue(now)
-              ? "lease-active"
-              : "lease-active",
+          // A conditional claim conflict is never safe to retry on this delivery.
+          // The competing worker may have acquired or renewed the lease after our read.
+          reason: "lease-active",
           task: current,
         };
     }
@@ -400,4 +413,3 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     }
   }
 }
-

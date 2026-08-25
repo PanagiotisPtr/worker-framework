@@ -1,0 +1,189 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  addMilliseconds,
+  calculateRetryDelayMs,
+  createWorkerFrameworkConfiguration,
+  executionEpoch,
+  hasScheduler,
+  isTerminal,
+  mathRandomSource,
+  normalizeThrownError,
+  scheduleVersion,
+  schedulerShardFor,
+  systemClock,
+  taskId,
+  taskType,
+  timestamp,
+  versionValue,
+  workerId,
+  workerFrameworkConfigurationFromEnvironment,
+  type PendingTask,
+  type RandomSource,
+} from "../src/index.js";
+
+const configurationInput = {
+  dispatchLeaseDurationMs: 5_000,
+  dispatchWatchdogTimeoutMs: 10_000,
+  leaseDurationMs: 60_000,
+  maxFailures: 3,
+  maxRetryDelayMs: 10_000,
+  queueUrl: "https://sqs.example.test/queue",
+  retryBaseDelayMs: 100,
+  schedulerIndexName: "scheduler-index",
+  schedulerShardCount: 16,
+  tableName: "tasks",
+  taskType: "email",
+};
+
+const productionEnvironment = {
+  WORKER_DISPATCH_LEASE_DURATION_MS: "5000",
+  WORKER_DISPATCH_WATCHDOG_TIMEOUT_MS: "10000",
+  WORKER_LEASE_DURATION_MS: "60000",
+  WORKER_MAX_FAILURES: "3",
+  WORKER_MAX_RETRY_DELAY_MS: "10000",
+  WORKER_QUEUE_URL: "https://sqs.example.test/queue",
+  WORKER_RETRY_BASE_DELAY_MS: "100",
+  WORKER_SCHEDULER_INDEX_NAME: "scheduler-index",
+  WORKER_SCHEDULER_SHARD_COUNT: "16",
+  WORKER_TABLE_NAME: "tasks",
+  WORKER_TASK_TYPE: "email",
+};
+
+describe("contracts and configuration", () => {
+  it("brands and validates primitive protocol values", () => {
+    expect(String(taskId("task-1"))).toBe("task-1");
+    expect(String(taskType("email"))).toBe("email");
+    expect(String(workerId("worker-1"))).toBe("worker-1");
+    expect(Number(executionEpoch(3))).toBe(3);
+    expect(Number(scheduleVersion(4))).toBe(4);
+    expect(versionValue(scheduleVersion(4))).toBe(4);
+    expect(Number(addMilliseconds(timestamp(4), 6))).toBe(10);
+
+    for (const factory of [
+      () => taskId(" "),
+      () => taskType(""),
+      () => workerId(""),
+      () => executionEpoch(-1),
+      () => scheduleVersion(1.5),
+      () => timestamp(Number.POSITIVE_INFINITY),
+      () => addMilliseconds(timestamp(1), -1),
+    ]) {
+      expect(factory).toThrow(TypeError);
+    }
+  });
+
+  it("creates a validated production configuration", () => {
+    const configuration = createWorkerFrameworkConfiguration(configurationInput);
+    expect(configuration.taskType).toBe(taskType("email"));
+    expect(configuration.queueUrl).toBe(configurationInput.queueUrl);
+
+    expect(() =>
+      createWorkerFrameworkConfiguration({
+        ...configurationInput,
+        maxRetryDelayMs: 99,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      createWorkerFrameworkConfiguration({
+        ...configurationInput,
+        schedulerShardCount: 0,
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createWorkerFrameworkConfiguration({
+        ...configurationInput,
+        queueUrl: " ",
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createWorkerFrameworkConfiguration({ ...configurationInput, queueUrl: "not-a-url" }),
+    ).toThrow("absolute HTTP(S)");
+    expect(() =>
+      createWorkerFrameworkConfiguration({ ...configurationInput, queueUrl: "ftp://example.test/queue" }),
+    ).toThrow("absolute HTTP(S)");
+  });
+
+  it("loads a complete, strict production configuration from an environment object", () => {
+    expect(workerFrameworkConfigurationFromEnvironment(productionEnvironment)).toMatchObject({
+      schedulerShardCount: 16,
+      tableName: "tasks",
+      taskType: taskType("email"),
+    });
+    expect(() =>
+      workerFrameworkConfigurationFromEnvironment({
+        ...productionEnvironment,
+        WORKER_QUEUE_URL: "",
+      }),
+    ).toThrow("WORKER_QUEUE_URL");
+    expect(() =>
+      workerFrameworkConfigurationFromEnvironment({
+        ...productionEnvironment,
+        WORKER_MAX_FAILURES: "1.5",
+      }),
+    ).toThrow("WORKER_MAX_FAILURES");
+  });
+
+  it("calculates bounded full-jitter retry delays and validates random sources", () => {
+    const zero: RandomSource = { next: () => 0 };
+    const almostOne: RandomSource = { next: () => 0.999999 };
+    const configuration = createWorkerFrameworkConfiguration(configurationInput);
+
+    expect(calculateRetryDelayMs(1, configuration, zero)).toBe(0);
+    expect(calculateRetryDelayMs(100, configuration, almostOne)).toBe(10_000);
+    expect(() => calculateRetryDelayMs(0, configuration, zero)).toThrow(TypeError);
+    expect(() =>
+      calculateRetryDelayMs(1, configuration, { next: () => 1 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      calculateRetryDelayMs(1, configuration, { next: () => Number.NaN }),
+    ).toThrow(RangeError);
+  });
+
+  it("uses stable non-negative scheduler shards", () => {
+    const first = schedulerShardFor(taskId("stable"), 16);
+    expect(first).toBe(schedulerShardFor(taskId("stable"), 16));
+    expect(Number(first)).toBeGreaterThanOrEqual(0);
+    expect(Number(first)).toBeLessThan(16);
+    expect(() => schedulerShardFor(taskId("x"), 0)).toThrow(TypeError);
+    expect(mathRandomSource.next()).toBeGreaterThanOrEqual(0);
+    expect(Number(systemClock.now())).toBeGreaterThan(0);
+  });
+
+  it("narrows schedulable and terminal task states", () => {
+    const pending: PendingTask<{ readonly recipient: string }> = {
+      attempt: 0,
+      executionEpoch: executionEpoch(0),
+      failureCount: 0,
+      maxFailures: 1,
+      payload: { recipient: "a@example.test" },
+      recoveryCount: 0,
+      scheduleVersion: scheduleVersion(1),
+      scheduler: {
+        at: timestamp(10),
+        reason: "DISPATCH_WATCHDOG",
+        shard: schedulerShardFor(taskId("task"), 2),
+      },
+      state: "PENDING",
+      taskId: taskId("task"),
+      taskType: taskType("email"),
+    };
+    expect(hasScheduler(pending)).toBe(true);
+    expect(isTerminal(pending)).toBe(false);
+  });
+
+  it("normalizes thrown values without persisting Error objects", () => {
+    expect(normalizeThrownError(new Error("boom"))).toEqual({
+      code: "UNHANDLED_EXCEPTION",
+      message: "boom",
+    });
+    expect(normalizeThrownError("boom")).toEqual({
+      code: "UNHANDLED_THROW",
+      message: "boom",
+    });
+    expect(normalizeThrownError({ reason: "boom" })).toEqual({
+      code: "UNHANDLED_THROW",
+      message: "Task handler threw a non-Error value",
+    });
+  });
+});

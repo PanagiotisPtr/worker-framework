@@ -135,14 +135,6 @@ function isSchedulable<P, R, C>(
   return task.state === "PENDING" || task.state === "RETRY_WAIT" || task.state === "RUNNING";
 }
 
-function toClaimed<P, C>(task: RunningTask<P, C>): ClaimedTask<P, C> {
-  if (task.scheduler === undefined) {
-    throw new Error("Running task must have a lease-expiry scheduler descriptor");
-  }
-
-  return task as ClaimedTask<P, C>;
-}
-
 export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> {
   private readonly tasks = new Map<TaskId, Task<P, R, C>>();
 
@@ -153,8 +145,8 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
   }
 
   public async acquireDispatchLease(
-    input: DispatchLeaseAcquireInput,
-  ): Promise<DispatchLeaseResult> {
+    input: DispatchLeaseAcquireInput<P, R, C>,
+  ): Promise<DispatchLeaseResult<P, R, C>> {
     const task = this.tasks.get(input.candidate.task.taskId);
     if (
       task === undefined ||
@@ -186,11 +178,12 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       kind: "acquired",
       lease: {
         expectedEpoch: updated.executionEpoch,
-        expectedReason: updated.scheduler?.reason ?? task.scheduler.reason,
+        expectedReason: task.scheduler.reason,
         expectedState: updated.state,
         expectedVersion: updated.scheduleVersion,
         taskId: updated.taskId,
       },
+      task: updated,
     };
   }
 
@@ -237,7 +230,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
 
   public async clearSchedulerDescriptor(
     input: DispatchLease,
-  ): Promise<SchedulerCleanupResult> {
+  ): Promise<SchedulerCleanupResult<P, R, C>> {
     const current = this.tasks.get(input.taskId);
     if (
       current === undefined ||
@@ -253,7 +246,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
 
     const updated = withoutScheduler(current);
     this.tasks.set(updated.taskId, updated);
-    return { cleared: true };
+    return { cleared: true, task: updated };
   }
 
   public async complete(
@@ -384,7 +377,13 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
 
     const nextExecutionEpoch = executionEpoch(epochValue(current.executionEpoch) + 1);
     const checkpoint = checkpointOf(current);
-    const running: RunningTask<P, C> = {
+    const scheduler = scheduleFor(
+      current.taskId,
+      "LEASE_EXPIRY",
+      addMilliseconds(input.now, input.leaseDurationMs),
+      previousScheduler?.shard ?? input.schedulerShard,
+    );
+    const running: ClaimedTask<P, C> = {
       ...baseOf(current),
       ...(checkpoint === undefined ? {} : { checkpoint }),
       attempt: current.attempt + 1,
@@ -393,23 +392,17 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       ownerId: input.workerId,
       recoveryCount: current.recoveryCount + (source === "expired-lease" ? 1 : 0),
       scheduleVersion: nextVersion(current.scheduleVersion),
-      scheduler: scheduleFor(
-        current.taskId,
-        "LEASE_EXPIRY",
-        addMilliseconds(input.now, input.leaseDurationMs),
-        previousScheduler?.shard ?? input.schedulerShard,
-      ),
+      scheduler,
       state: "RUNNING",
     };
     this.tasks.set(running.taskId, running);
-    return { kind: "claimed", source, task: toClaimed(running) };
+    return { kind: "claimed", source, task: running };
   }
 
-  private isSchedulerEligible(task: Task<P, R, C>, now: Timestamp): boolean {
-    if (!hasScheduler(task)) {
-      return false;
-    }
-
+  private isSchedulerEligible(
+    task: SchedulableTask<P, R, C> & { readonly scheduler: SchedulerDescriptor },
+    now: Timestamp,
+  ): boolean {
     switch (task.scheduler.reason) {
       case "DISPATCH_WATCHDOG":
         return task.state === "PENDING";

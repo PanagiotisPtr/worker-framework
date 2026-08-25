@@ -6,6 +6,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],
+      exclude: ["src/queue.ts", "src/repository.ts"],
       reporter: ["text", "json", "html"],
       thresholds: {
         branches: 100,
@@ -16,4 +17,3 @@ export default defineConfig({
     }
   }
 });
-

@@ -91,29 +91,29 @@ export interface DispatchLease {
   readonly taskId: TaskId;
 }
 
-export interface DispatchLeaseAcquireInput {
-  readonly candidate: SchedulerCandidate<unknown, unknown, unknown>;
+export interface DispatchLeaseAcquireInput<P, R, C> {
+  readonly candidate: SchedulerCandidate<P, R, C>;
   readonly dispatchLeaseDurationMs: number;
   readonly now: Timestamp;
 }
 
-export type DispatchLeaseResult =
-  | { readonly kind: "acquired"; readonly lease: DispatchLease }
+export type DispatchLeaseResult<P, R, C> =
+  | { readonly kind: "acquired"; readonly lease: DispatchLease; readonly task: Task<P, R, C> }
   | { readonly kind: "not-acquired" };
 
-export interface SchedulerCleanupResult {
-  readonly cleared: boolean;
-}
+export type SchedulerCleanupResult<P, R, C> =
+  | { readonly cleared: false }
+  | { readonly cleared: true; readonly task: Task<P, R, C> };
 
 export interface TaskRepository<P, R, C> {
   readonly acquireDispatchLease: (
-    input: DispatchLeaseAcquireInput,
-  ) => Promise<DispatchLeaseResult>;
+    input: DispatchLeaseAcquireInput<P, R, C>,
+  ) => Promise<DispatchLeaseResult<P, R, C>>;
   readonly checkpoint: (input: CheckpointCommand<C>) => Promise<FencedWriteResult<P, C, R>>;
   readonly claim: (input: ClaimInput) => Promise<ClaimResult<P, R, C>>;
   readonly clearSchedulerDescriptor: (
     input: DispatchLease,
-  ) => Promise<SchedulerCleanupResult>;
+  ) => Promise<SchedulerCleanupResult<P, R, C>>;
   readonly complete: (
     input: CompleteCommand<R>,
   ) => Promise<

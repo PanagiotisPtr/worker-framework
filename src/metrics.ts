@@ -271,9 +271,8 @@ export class EmfFileMetricSink implements MetricSink {
   }
 
   public async close(): Promise<void> {
-    await this.enqueue(async () => {
-      this.closed = true;
-    });
+    this.closed = true;
+    await this.flush();
   }
 
   public async emit(event: MetricEvent): Promise<void> {

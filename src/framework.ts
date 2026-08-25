@@ -290,6 +290,9 @@ export class WorkerFramework<P, R, C> {
       outcome = { error: normalizeThrownError(error), kind: "retry" };
     }
 
+    if (abortController.signal.aborted) {
+      return { kind: "lease-lost" };
+    }
     return this.persistOutcome(task, outcome);
   }
 

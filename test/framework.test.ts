@@ -1,0 +1,436 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  createWorkerFrameworkConfiguration,
+  executionEpoch,
+  hasScheduler,
+  InMemoryTaskRepository,
+  noopMetricSink,
+  scheduleVersion,
+  schedulerShard,
+  taskId,
+  taskType,
+  timestamp,
+  workerId,
+  WorkerFramework,
+  type Clock,
+  type CompleteCommand,
+  type DispatchLeaseAcquireInput,
+  type DispatchLeaseResult,
+  type FailCommand,
+  type FencedWriteResult,
+  type HeartbeatCommand,
+  type IdGenerator,
+  type MetricEvent,
+  type MetricSink,
+  type PendingTask,
+  type RandomSource,
+  type ReceivedWorkMessage,
+  type TaskDefinition,
+  type WorkQueue,
+} from "../src/index.js";
+
+type Payload = { readonly value: string };
+type Result = { readonly value: string };
+type Checkpoint = { readonly step: number };
+
+class MutableClock implements Clock {
+  public current = timestamp(0);
+
+  public readonly now = (): ReturnType<typeof timestamp> => this.current;
+}
+
+class RecordingQueue implements WorkQueue {
+  public readonly deleted: ReceivedWorkMessage["receipt"][] = [];
+  public readonly published: string[] = [];
+  public deleteFailure = false;
+  public publishFailure = false;
+
+  public readonly delete = async (receipt: ReceivedWorkMessage["receipt"]): Promise<void> => {
+    if (this.deleteFailure) {
+      throw new Error("delete failed");
+    }
+    this.deleted.push(receipt);
+  };
+
+  public readonly publish = async ({ taskId: nextTaskId }: { readonly taskId: ReturnType<typeof taskId> }): Promise<void> => {
+    if (this.publishFailure) {
+      throw new Error("publish failed");
+    }
+    this.published.push(String(nextTaskId));
+  };
+
+  public async *receive(): AsyncIterable<ReceivedWorkMessage> {
+    return;
+  }
+}
+
+class RecordingMetrics implements MetricSink {
+  public closed = false;
+  public events: MetricEvent[] = [];
+  public failure = false;
+
+  public readonly close = async (): Promise<void> => {
+    this.closed = true;
+  };
+
+  public readonly emit = async (event: MetricEvent): Promise<void> => {
+    if (this.failure) {
+      throw new Error("metric failure");
+    }
+    this.events.push(event);
+  };
+
+  public readonly flush = async (): Promise<void> => undefined;
+}
+
+class CompletionRejectingRepository extends InMemoryTaskRepository<
+  Payload,
+  Result,
+  Checkpoint
+> {
+  public override async complete(input: CompleteCommand<Result>) {
+    return { kind: "rejected" as const, task: await this.get(input.taskId) };
+  }
+}
+
+class ContextWriteRejectingRepository extends InMemoryTaskRepository<
+  Payload,
+  Result,
+  Checkpoint
+> {
+  public override async checkpoint(input: import("../src/index.js").CheckpointCommand<Checkpoint>): Promise<FencedWriteResult<Payload, Checkpoint, Result>> {
+    return { kind: "rejected", task: await this.get(input.taskId) };
+  }
+
+  public override async heartbeat(input: HeartbeatCommand): Promise<FencedWriteResult<Payload, Checkpoint, Result>> {
+    return { kind: "rejected", task: await this.get(input.taskId) };
+  }
+}
+
+class OutcomeRejectingRepository extends InMemoryTaskRepository<Payload, Result, Checkpoint> {
+  public override async fail(input: FailCommand) {
+    return { kind: "rejected" as const, task: await this.get(input.taskId) };
+  }
+}
+
+class NotAcquiringRepository extends InMemoryTaskRepository<Payload, Result, Checkpoint> {
+  public override async acquireDispatchLease(
+    _input: DispatchLeaseAcquireInput<Payload, Result, Checkpoint>,
+  ): Promise<DispatchLeaseResult<Payload, Result, Checkpoint>> {
+    return { kind: "not-acquired" };
+  }
+}
+
+const configuration = createWorkerFrameworkConfiguration({
+  dispatchLeaseDurationMs: 5,
+  dispatchWatchdogTimeoutMs: 5,
+  leaseDurationMs: 10,
+  maxFailures: 2,
+  maxRetryDelayMs: 100,
+  queueUrl: "https://sqs.example.test/queue",
+  retryBaseDelayMs: 10,
+  schedulerIndexName: "scheduler",
+  schedulerShardCount: 1,
+  tableName: "tasks",
+  taskType: "email",
+});
+
+const idGenerator: IdGenerator = {
+  nextTaskId: () => taskId("generated-task"),
+};
+const random: RandomSource = { next: () => 0 };
+
+function definition(
+  handler: TaskDefinition<Payload, Result, Checkpoint>["handler"],
+): TaskDefinition<Payload, Result, Checkpoint> {
+  return {
+    handler,
+    payloadCodec: {
+      decode: () => ({ ok: false, error: "not used" }),
+      encode: () => ({ value: "encoded" }),
+    },
+    resultCodec: {
+      decode: () => ({ ok: false, error: "not used" }),
+      encode: () => ({ value: "encoded" }),
+    },
+    taskType: taskType("email"),
+  };
+}
+
+function framework(
+  handler: TaskDefinition<Payload, Result, Checkpoint>["handler"],
+  dependencies: Partial<{
+    readonly metrics: MetricSink;
+    readonly queue: RecordingQueue;
+    readonly repository: InMemoryTaskRepository<Payload, Result, Checkpoint>;
+  }> = {},
+): {
+  readonly clock: MutableClock;
+  readonly metrics: MetricSink;
+  readonly queue: RecordingQueue;
+  readonly repository: InMemoryTaskRepository<Payload, Result, Checkpoint>;
+  readonly service: WorkerFramework<Payload, Result, Checkpoint>;
+} {
+  const clock = new MutableClock();
+  const repository =
+    dependencies.repository ?? new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+  const queue = dependencies.queue ?? new RecordingQueue();
+  const metrics = dependencies.metrics ?? new RecordingMetrics();
+  return {
+    clock,
+    metrics,
+    queue,
+    repository,
+    service: new WorkerFramework({
+      clock,
+      configuration,
+      idGenerator,
+      metrics,
+      random,
+      repository,
+      taskDefinition: definition(handler),
+      workQueue: queue,
+      workerId: workerId("worker"),
+    }),
+  };
+}
+
+const message = (id = "generated-task"): ReceivedWorkMessage => ({
+  receipt: "receipt" as ReceivedWorkMessage["receipt"],
+  taskId: taskId(id),
+});
+
+describe("WorkerFramework", () => {
+  it("creates and initially publishes a task with safe conditional cleanup", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    expect(created.scheduler?.reason).toBe("DISPATCH_WATCHDOG");
+    const published = await subject.service.publishInitial(created);
+    expect(published).toEqual({ cleanupApplied: true, published: true });
+    expect(subject.queue.published).toEqual(["generated-task"]);
+    const stored = await subject.repository.get(created.taskId);
+    expect(stored === undefined ? undefined : hasScheduler(stored)).toBe(false);
+  });
+
+  it("does not let metric errors or publisher failures violate task state", async () => {
+    const queue = new RecordingQueue();
+    queue.publishFailure = true;
+    const metrics = new RecordingMetrics();
+    metrics.failure = true;
+    const subject = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { metrics, queue },
+    );
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await expect(subject.service.publishInitial(created)).rejects.toThrow("publish failed");
+    const stored = await subject.repository.get(created.taskId);
+    expect(stored === undefined ? undefined : hasScheduler(stored)).toBe(true);
+  });
+
+  it("reconciles due descriptors across shards and handles publish failures", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    await subject.service.createTask({ payload: { value: "work" } });
+    subject.clock.current = timestamp(5);
+    expect(await subject.service.reconcileOnce()).toEqual({
+      acquired: 1,
+      cleanupApplied: 1,
+      notAcquired: 0,
+      publishFailures: 0,
+      published: 1,
+    });
+
+    const failingQueue = new RecordingQueue();
+    failingQueue.publishFailure = true;
+    const failing = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { queue: failingQueue },
+    );
+    await failing.service.createTask({ payload: { value: "work" } });
+    failing.clock.current = timestamp(5);
+    expect(await failing.service.reconcileOnce()).toMatchObject({
+      acquired: 1,
+      publishFailures: 1,
+      published: 0,
+    });
+    await expect(failing.service.reconcileOnce(0)).rejects.toThrow(TypeError);
+  });
+
+  it("runs successful handlers and exposes fenced checkpoint/heartbeat helpers", async () => {
+    const subject = framework(async (context) => {
+      expect((await context.checkpoint({ step: 1 })).kind).toBe("applied");
+      expect((await context.heartbeat()).kind).toBe("applied");
+      return { kind: "succeeded", result: { value: context.task.payload.value } };
+    });
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    expect(await subject.service.runMessage(message())).toEqual({ kind: "succeeded" });
+    expect((await subject.repository.get(taskId("generated-task")))?.state).toBe("SUCCEEDED");
+  });
+
+  it("deletes messages for non-claimable work and reports deletion failure after a claim", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    await subject.service.runMessage(message());
+    expect(await subject.service.runMessage(message())).toEqual({
+      kind: "claim-not-available",
+      reason: "terminal",
+    });
+
+    const queue = new RecordingQueue();
+    queue.deleteFailure = true;
+    const blocked = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { queue },
+    );
+    const blockedTask = await blocked.service.createTask({ payload: { value: "work" } });
+    await expect(blocked.service.runMessage(message(String(blockedTask.taskId)))).resolves.toEqual({
+      kind: "queue-delete-failed",
+    });
+  });
+
+  it("persists retryable, non-retryable, thrown, and lease-lost outcomes", async () => {
+    const retry = framework(async () => ({
+      error: { code: "retry", message: "retry" },
+      kind: "retry",
+    }));
+    const retryTask = await retry.service.createTask({ payload: { value: "work" } });
+    await retry.service.publishInitial(retryTask);
+    expect(await retry.service.runMessage(message())).toEqual({ kind: "retry-scheduled" });
+    retry.clock.current = timestamp(10);
+    expect(await retry.service.runMessage(message())).toEqual({ kind: "failed" });
+
+    const failure = framework(async () => ({
+      error: { code: "failed", message: "failed" },
+      kind: "failed",
+    }));
+    const failureTask = await failure.service.createTask({ payload: { value: "work" } });
+    await failure.service.publishInitial(failureTask);
+    expect(await failure.service.runMessage(message())).toEqual({ kind: "failed" });
+
+    const thrown = framework(async () => {
+      throw new Error("handler boom");
+    });
+    const thrownTask = await thrown.service.createTask({ payload: { value: "work" } });
+    await thrown.service.publishInitial(thrownTask);
+    expect(await thrown.service.runMessage(message())).toEqual({ kind: "retry-scheduled" });
+
+    const staleRepository = new CompletionRejectingRepository();
+    const staleWorker = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { repository: staleRepository },
+    );
+    const staleTask = await staleWorker.service.createTask({ payload: { value: "work" } });
+    await staleWorker.service.publishInitial(staleTask);
+    expect(await staleWorker.service.runMessage(message())).toEqual({
+      kind: "lease-lost",
+    });
+  });
+
+  it("rejects mismatched task types and duplicate IDs that no longer identify pending work", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+      {
+        attempt: 1,
+        executionEpoch: executionEpoch(1),
+        failureCount: 0,
+        maxFailures: 2,
+        payload: { value: "work" },
+        recoveryCount: 0,
+        result: { value: "done" },
+        scheduleVersion: scheduleVersion(2),
+        state: "SUCCEEDED",
+        taskId: taskId("generated-task"),
+        taskType: taskType("email"),
+      },
+    ]);
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      repository,
+    });
+    await expect(subject.service.createTask({ payload: { value: "work" } })).rejects.toThrow(
+      "non-pending",
+    );
+
+    expect(
+      () =>
+        new WorkerFramework({
+          clock: { now: () => timestamp(0) },
+          configuration,
+          idGenerator,
+          metrics: noopMetricSink,
+          random,
+          repository: new InMemoryTaskRepository<Payload, Result, Checkpoint>(),
+          taskDefinition: { ...definition(async () => ({ kind: "succeeded", result: { value: "x" } })), taskType: taskType("other") },
+          workQueue: new RecordingQueue(),
+          workerId: workerId("worker"),
+        }),
+    ).toThrow("configuration.taskType");
+  });
+
+  it("treats rejected context writes and rejected outcome writes as lease loss", async () => {
+    let checkpointAborted = false;
+    const checkpoint = framework(
+      async (context) => {
+        expect((await context.checkpoint({ step: 1 })).kind).toBe("rejected");
+        checkpointAborted = context.abortSignal.aborted;
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { repository: new ContextWriteRejectingRepository() },
+    );
+    const checkpointTask = await checkpoint.service.createTask({ payload: { value: "work" } });
+    await checkpoint.service.publishInitial(checkpointTask);
+    await expect(checkpoint.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+    expect(checkpointAborted).toBe(true);
+
+    let heartbeatAborted = false;
+    const heartbeat = framework(
+      async (context) => {
+        expect((await context.heartbeat()).kind).toBe("rejected");
+        heartbeatAborted = context.abortSignal.aborted;
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { repository: new ContextWriteRejectingRepository() },
+    );
+    const heartbeatTask = await heartbeat.service.createTask({ payload: { value: "work" } });
+    await heartbeat.service.publishInitial(heartbeatTask);
+    await expect(heartbeat.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+    expect(heartbeatAborted).toBe(true);
+
+    const rejectedFailure = framework(
+      async () => ({ error: { code: "no", message: "no" }, kind: "failed" }),
+      { repository: new OutcomeRejectingRepository() },
+    );
+    const failureTask = await rejectedFailure.service.createTask({ payload: { value: "work" } });
+    await rejectedFailure.service.publishInitial(failureTask);
+    await expect(rejectedFailure.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+
+    const rejectedRetry = framework(
+      async () => ({ error: { code: "no", message: "no" }, kind: "retry" }),
+      { repository: new OutcomeRejectingRepository() },
+    );
+    const retryTask = await rejectedRetry.service.createTask({ payload: { value: "work" } });
+    await rejectedRetry.service.publishInitial(retryTask);
+    await expect(rejectedRetry.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+  });
+
+  it("reports scheduler candidates that another reconciler has already leased", async () => {
+    const subject = framework(
+      async () => ({ kind: "succeeded", result: { value: "done" } }),
+      { repository: new NotAcquiringRepository() },
+    );
+    await subject.service.createTask({ payload: { value: "work" } });
+    subject.clock.current = timestamp(5);
+    await expect(subject.service.reconcileOnce()).resolves.toMatchObject({
+      acquired: 0,
+      notAcquired: 1,
+      published: 0,
+    });
+  });
+
+  it("rejects an initial publication without its watchdog descriptor", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    const { scheduler: _scheduler, ...withoutScheduler } = created;
+    await expect(subject.service.publishInitial(withoutScheduler)).rejects.toThrow("watchdog");
+  });
+});
