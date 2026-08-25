@@ -13,6 +13,7 @@ The public seam is deliberately small:
   publication outcome at the corresponding request index.
 - `MetricSink` is observational; a metric failure never changes task state.
 - `Codec<T>` keeps payload, result, and checkpoint serialization explicit.
+- `TaskAdministrator` isolates the privileged failed-task recycle operation.
 
 `InMemoryTaskRepository` is a deterministic test adapter. Production adapters
 are `DynamoDbTaskRepository` and `SqsWorkQueue`; both depend on narrow command
@@ -30,18 +31,25 @@ WORKER_TABLE_NAME=worker-tasks
 WORKER_SCHEDULER_INDEX_NAME=scheduler-due
 WORKER_QUEUE_URL=https://sqs.eu-west-1.amazonaws.com/123456789012/email-work
 WORKER_SCHEDULER_SHARD_COUNT=32
+WORKER_CLOCK_SKEW_ALLOWANCE_MS=1000
 WORKER_DISPATCH_LEASE_DURATION_MS=30000
 WORKER_DISPATCH_WATCHDOG_TIMEOUT_MS=60000
 WORKER_LEASE_DURATION_MS=120000
 WORKER_MAX_FAILURES=8
+WORKER_MAX_RECOVERIES=5
 WORKER_RETRY_BASE_DELAY_MS=1000
 WORKER_MAX_RETRY_DELAY_MS=300000
 ```
 
-Keep `WORKER_LEASE_DURATION_MS` comfortably above normal handler runtime and
-have long-running handlers call `context.heartbeat()`. A rejected heartbeat or
-checkpoint aborts the supplied signal and the framework reports `lease-lost`
-without persisting the handler outcome.
+Set `WORKER_CLOCK_SKEW_ALLOWANCE_MS` to the maximum absolute host-clock skew
+your infrastructure enforces. The lease must exceed twice that allowance and
+should also leave a network/write budget. Keep it comfortably above normal
+handler runtime and have long-running handlers call `context.heartbeat()`. The
+framework aborts the supplied signal at the skew-padded lease deadline; task
+code and external clients must observe that signal. A rejected heartbeat or
+checkpoint also aborts it and reports `lease-lost` without persisting the
+handler outcome. `WORKER_MAX_RECOVERIES` independently bounds repeated
+expired-lease claims.
 
 ## Application API
 
@@ -62,6 +70,7 @@ There are two mutually exclusive initial-dispatch modes:
 import {
   createAwsWorkerRuntime,
   defineTask,
+  taskId,
   workerFrameworkConfigurationFromEnvironment,
   workerId,
 } from "worker-framework";
@@ -107,19 +116,27 @@ defaults for time/IDs/randomness/no-op metrics, and a strict DynamoDB document
 codec from the task definition. Payload, result, and checkpoint data are
 serialized and deserialized through their configured codecs, with strict
 document-shape validation. Pass `taskDocumentCodec` only when adopting an
-existing document format that needs a migration adapter.
+existing document format that needs a migration adapter. Such an adapter may
+change application-value serialization, but must retain the canonical
+top-level control-field names because atomic conditions and updates address
+those fields directly.
 
 The DynamoDB table primary key is `taskId` (string). Create a GSI named by
 `WORKER_SCHEDULER_INDEX_NAME` with partition key `schedulerShard` (number) and
 sort key `schedulerAt` (number), using an `ALL` projection so reconciliation can
 decode the complete task. Only nonterminal task records with a scheduler
 descriptor should materialize both attributes, making the index sparse.
+The stock task-specific runtime assumes this table, GSI, and Stream contain one
+task type. Use dedicated resources per task type; sharing them requires a
+registry codec and scheduler query layer able to decode every projected item.
 
 The runtime intentionally separates deployment roles:
 
 - `runtime.client.enqueue(payload)` is for API/producer services.
 - `runtime.client.create(payload)` persists a stream-dispatched task without a
   direct initial queue write.
+- `runtime.admin.recycleFailed(taskId)` is an explicitly privileged operation
+  that reopens failed work while preserving its checkpoint.
 - `runtime.initialDispatcher.dispatch(tasks)` performs a batched, conditional
   initial publish; it is normally called only by the DynamoDB Streams handler.
 - `runtime.worker.processMessage(message)` is for a directly-polled worker.
@@ -134,16 +151,37 @@ checkpoint or heartbeat aborts the handler and prevents a final outcome write.
 Checkpointing is not a heartbeat; long-running work must call
 `context.heartbeat()` separately.
 
-The DynamoDB adapter uses consistent reads followed by conditional full-item
-replacement. The condition includes the task ID, state, execution epoch, and
-schedule version; handler mutations additionally require the owning worker and
-an unexpired lease. This is intentional fencing, not a best-effort lock.
+Every transition to `FAILED` retains the last checkpoint. Recycling performs
+one conditional `FAILED → PENDING` update, resets `failureCount` and
+`recoveryCount`, preserves attempt/epoch history and `lastError`, installs a
+new versioned watchdog, then publishes through the normal exact-cleanup path:
+
+```ts
+const recycled = await runtime.admin.recycleFailed(taskId("failed-task-id"));
+if (recycled.kind === "recycled") {
+  // recycled.task.checkpoint is available to the next claimed handler
+}
+```
+
+Only an administrative role should expose this API. Concurrent recycle calls
+are safe: at most one observes `FAILED`; a publication error leaves the new
+watchdog for reconciliation. `SUCCEEDED` tasks can never be recycled.
+
+The DynamoDB adapter uses branch-specific, conditional `UpdateItem` operations
+for every authoritative mutation (and a conditional `PutItem` only for initial
+creation). Checkpoint, claim, heartbeat, completion, failure, cleanup, and
+recycle update only their targeted fields; atomic arithmetic advances epochs,
+counters, and scheduler generations. Worker mutations require the matching
+state, epoch, owner, and skew-padded unexpired lease. Strong reads are used only
+to classify conflicts or evaluate a branch—not to replace authoritative task
+documents.
 
 ## Lambda deployment
 
 The production stream-first deployment has three independent Lambda functions.
 They share the task definition, task table, queue, and configuration; they do
-not share in-memory state.
+not share in-memory state. A recycle endpoint or operations command is a
+separate privileged control-plane role, not part of the worker Lambda.
 
 ```text
 API / producer ── client.create() ──> DynamoDB task table
@@ -290,8 +328,9 @@ or unexpected infrastructure errors appear in `batchItemFailures` for retry.
 [AWS’s SQS Lambda error-handling guide](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
 describes that response model.
 
-Set the Lambda timeout below `WORKER_LEASE_DURATION_MS`, leaving time for the
-last checkpoint/outcome write. The SQS visibility timeout is not a lease;
+Set the Lambda timeout below
+`WORKER_LEASE_DURATION_MS - WORKER_CLOCK_SKEW_ALLOWANCE_MS`, leaving time for
+the last checkpoint/outcome write. The SQS visibility timeout is not a lease;
 DynamoDB’s fenced lease is authoritative. For workloads that can outlive the
 lease, divide them into checkpoints and call `context.heartbeat()` before the
 lease expires.
@@ -311,16 +350,20 @@ and expired worker lease.
 Give each role a separate least-privilege execution role. The Stream Lambda
 needs stream read permissions (`DescribeStream`, `GetRecords`,
 `GetShardIterator`, `ListStreams`), `sqs:SendMessage` on the work queue, and
-`dynamodb:GetItem`/`PutItem` on the task table for conditional watchdog cleanup.
-The worker needs DynamoDB `GetItem`/`PutItem`; its event-source mapping role
+`dynamodb:UpdateItem` on the task table for conditional watchdog cleanup.
+The worker needs DynamoDB `GetItem`/`UpdateItem`; its event-source mapping role
 also needs SQS receive/delete/get-attributes permissions. The reconciler needs
-DynamoDB `Query` on the scheduler GSI plus task `GetItem`/`PutItem`, and
-`sqs:SendMessage`. All functions need their normal CloudWatch Logs permissions.
+DynamoDB `Query` on the scheduler GSI plus task `UpdateItem`, and
+`sqs:SendMessage`. Producers need `PutItem` (and `GetItem` to resolve an
+idempotent create conflict). Grant an admin endpoint `UpdateItem` and
+`sqs:SendMessage` only if it exposes `recycleFailed`; do not grant that action
+to worker business code. All functions need their normal CloudWatch Logs
+permissions.
 
 Monitor DynamoDB Stream iterator age, stream Lambda errors/throttles and its
 failure destination, SQS queue depth and DLQ depth, DynamoDB throttles, Lambda
 timeouts, and the framework’s `DispatchFailed`, `DispatchCleanupFailed`, and
-`LeaseLost` EMF metrics. Size DynamoDB capacity and Lambda concurrency before
+`LeaseLost`/`TaskRecycled` EMF metrics. Size DynamoDB capacity and Lambda concurrency before
 a known burst; the stream dispatcher is intentionally small and batched, but
 the authoritative table remains the throughput bottleneck.
 
@@ -334,6 +377,7 @@ the authoritative table remains the throughput bottleneck.
 | SQS accepts but watchdog cleanup fails | Queue notification is durable; watchdog remains | The event is acknowledged; reconciler may later send a safe duplicate. |
 | Worker receives a duplicate | Conditional claim is rejected | Worker acknowledges it without running business logic. |
 | Worker dies after a business side effect | An expired lease is recovered | Handler resumes from its checkpoint; the external effect must be idempotent. |
+| Failure/recovery budget is exhausted | Task is `FAILED` and its checkpoint remains | An operator may inspect it and invoke the privileged recycle API. |
 
 The last row is the boundary of the framework’s guarantee. Checkpoint *after*
 an idempotent business effect using a stable key derived from task ID and the

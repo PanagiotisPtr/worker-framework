@@ -2,24 +2,30 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  UpdateCommand,
   type GetCommandOutput,
   type PutCommandOutput,
   type QueryCommandOutput,
+  type UpdateCommandOutput,
 } from "@aws-sdk/lib-dynamodb";
 import { describe, expect, it } from "vitest";
 
 import {
   DynamoDbTaskRepository,
   executionEpoch,
+  IndeterminateClaimConflictError,
   scheduleVersion,
   schedulerShard,
   taskId,
   taskType,
   timestamp,
   workerId,
+  type DispatchLease,
   type DynamoDbDocumentClient,
   type DynamoTaskDocumentCodec,
+  type FailedTask,
   type PendingTask,
+  type RetryWaitingTask,
   type RunningTask,
   type Task,
 } from "../src/index.js";
@@ -27,11 +33,6 @@ import {
 type Payload = { readonly value: string };
 type Result = { readonly value: string };
 type Checkpoint = { readonly step: number };
-
-function succeeded(id = "task"): Task<Payload, Result, Checkpoint> {
-  const { scheduler: _scheduler, ...base } = pending(id);
-  return { ...base, result: { value: "done" }, state: "SUCCEEDED" };
-}
 
 const pending = (id = "task", at = 1): PendingTask<Payload> => ({
   attempt: 0,
@@ -51,13 +52,19 @@ const pending = (id = "task", at = 1): PendingTask<Payload> => ({
   taskType: taskType("email"),
 });
 
-const running = (id = "task", leaseExpiresAt = 10): RunningTask<Payload, Checkpoint> => ({
+const running = (
+  id = "task",
+  leaseExpiresAt = 10,
+  recoveryCount = 0,
+  version = 2,
+): RunningTask<Payload, Checkpoint> => ({
   ...pending(id),
   attempt: 1,
   executionEpoch: executionEpoch(1),
   leaseExpiresAt: timestamp(leaseExpiresAt),
   ownerId: workerId("worker"),
-  scheduleVersion: scheduleVersion(2),
+  recoveryCount,
+  scheduleVersion: scheduleVersion(version),
   scheduler: {
     at: timestamp(leaseExpiresAt),
     reason: "LEASE_EXPIRY",
@@ -66,40 +73,89 @@ const running = (id = "task", leaseExpiresAt = 10): RunningTask<Payload, Checkpo
   state: "RUNNING",
 });
 
-const command = {
-  epoch: executionEpoch(1),
-  now: timestamp(1),
-  taskId: taskId("task"),
-  workerId: workerId("worker"),
-};
+const retryWaiting = (id = "task", nextAttemptAt = 5): RetryWaitingTask<Payload, Checkpoint> => ({
+  ...pending(id),
+  attempt: 1,
+  executionEpoch: executionEpoch(1),
+  failureCount: 1,
+  lastError: { code: "RETRY", message: "retry" },
+  nextAttemptAt: timestamp(nextAttemptAt),
+  scheduleVersion: scheduleVersion(3),
+  scheduler: {
+    at: timestamp(nextAttemptAt),
+    reason: "RETRY",
+    shard: schedulerShard(0),
+  },
+  state: "RETRY_WAIT",
+});
+
+function succeeded(id = "task"): Task<Payload, Result, Checkpoint> {
+  const { scheduler: _scheduler, ...base } = pending(id);
+  return {
+    ...base,
+    attempt: 1,
+    executionEpoch: executionEpoch(1),
+    result: { value: "done" },
+    scheduleVersion: scheduleVersion(3),
+    state: "SUCCEEDED",
+  };
+}
+
+function failed(id = "task", failureCount = 0): FailedTask<Payload, Checkpoint> {
+  const { scheduler: _scheduler, ...base } = pending(id);
+  return {
+    ...base,
+    attempt: 1,
+    executionEpoch: executionEpoch(1),
+    failureCount,
+    lastError: { code: "FAILED", message: "failed" },
+    scheduleVersion: scheduleVersion(3),
+    state: "FAILED",
+  };
+}
 
 const codec: DynamoTaskDocumentCodec<Payload, Result, Checkpoint> = {
   decode: (item) => item.task as Task<Payload, Result, Checkpoint>,
   encode: (task) => ({
+    attempt: task.attempt,
+    executionEpoch: Number(task.executionEpoch),
+    failureCount: task.failureCount,
+    maxFailures: task.maxFailures,
+    recoveryCount: task.recoveryCount,
+    scheduleVersion: Number(task.scheduleVersion),
+    ...(task.state === "FAILED" || task.state === "SUCCEEDED" || task.scheduler === undefined
+      ? {}
+      : {
+          schedulerAt: Number(task.scheduler.at),
+          schedulerReason: task.scheduler.reason,
+          schedulerShard: Number(task.scheduler.shard),
+        }),
+    state: task.state,
     task,
     taskId: String(task.taskId),
-    ...(task.state === "FAILED" || task.state === "SUCCEEDED"
-      ? {}
-      : task.scheduler === undefined
-        ? {}
-        : {
-            schedulerAt: Number(task.scheduler.at),
-            schedulerReason: task.scheduler.reason,
-            schedulerShard: Number(task.scheduler.shard),
-          }),
   }),
+  encodeCheckpoint: (checkpoint) => checkpoint,
+  encodeResult: (result) => result,
+  encodeTaskError: (error) => error,
 };
 
+type DynamoOutput =
+  | Error
+  | GetCommandOutput
+  | PutCommandOutput
+  | QueryCommandOutput
+  | UpdateCommandOutput;
+type DynamoCommand = GetCommand | PutCommand | QueryCommand | UpdateCommand;
+
 class FakeDynamoClient implements DynamoDbDocumentClient {
-  public readonly commands: Array<GetCommand | PutCommand | QueryCommand> = [];
-  public readonly responses: Array<GetCommandOutput | PutCommandOutput | QueryCommandOutput | Error> = [];
+  public readonly commands: DynamoCommand[] = [];
+  public readonly responses: DynamoOutput[] = [];
 
   public async send(command: GetCommand): Promise<GetCommandOutput>;
   public async send(command: PutCommand): Promise<PutCommandOutput>;
   public async send(command: QueryCommand): Promise<QueryCommandOutput>;
-  public async send(
-    command: GetCommand | PutCommand | QueryCommand,
-  ): Promise<GetCommandOutput | PutCommandOutput | QueryCommandOutput> {
+  public async send(command: UpdateCommand): Promise<UpdateCommandOutput>;
+  public async send(command: DynamoCommand): Promise<Exclude<DynamoOutput, Error>> {
     this.commands.push(command);
     const response = this.responses.shift() ?? { $metadata: {} };
     if (response instanceof Error) {
@@ -107,6 +163,20 @@ class FakeDynamoClient implements DynamoDbDocumentClient {
     }
     return response;
   }
+}
+
+function document(task: Task<Payload, Result, Checkpoint>): Record<string, unknown> {
+  return codec.encode(task);
+}
+
+function getOutput(task: Task<Payload, Result, Checkpoint> | undefined): GetCommandOutput {
+  return task === undefined
+    ? { $metadata: {} }
+    : { $metadata: {}, Item: document(task) };
+}
+
+function updateOutput(task: Task<Payload, Result, Checkpoint>): UpdateCommandOutput {
+  return { $metadata: {}, Attributes: document(task) };
 }
 
 function conditionalFailure(): Error {
@@ -117,18 +187,48 @@ function conditionalFailure(): Error {
 
 function repository(
   client = new FakeDynamoClient(),
-): { readonly client: FakeDynamoClient; readonly repository: DynamoDbTaskRepository<Payload, Result, Checkpoint> } {
+  nextCodec = codec,
+): {
+  readonly client: FakeDynamoClient;
+  readonly repository: DynamoDbTaskRepository<Payload, Result, Checkpoint>;
+} {
   return {
     client,
-    repository: new DynamoDbTaskRepository(client, codec, {
+    repository: new DynamoDbTaskRepository(client, nextCodec, {
       schedulerIndexName: "scheduler-index",
       tableName: "tasks",
     }),
   };
 }
 
+const claimInput = {
+  leaseDurationMs: 10,
+  maxRecoveries: 2,
+  now: timestamp(1),
+  schedulerShard: schedulerShard(0),
+  taskId: taskId("task"),
+  workerId: workerId("worker"),
+};
+
+const fencedCommand = {
+  epoch: executionEpoch(1),
+  now: timestamp(1),
+  taskId: taskId("task"),
+  workerId: workerId("worker"),
+};
+
+const watchdogCleanup: DispatchLease = {
+  expectedAt: timestamp(1),
+  expectedEpoch: executionEpoch(0),
+  expectedReason: "DISPATCH_WATCHDOG",
+  expectedShard: schedulerShard(0),
+  expectedState: "PENDING",
+  expectedVersion: scheduleVersion(1),
+  taskId: taskId("task"),
+};
+
 describe("DynamoDbTaskRepository", () => {
-  it("validates configuration and reads consistently", async () => {
+  it("validates configuration, canonical documents, and strongly consistent reads", async () => {
     expect(
       () =>
         new DynamoDbTaskRepository(new FakeDynamoClient(), codec, {
@@ -145,198 +245,555 @@ describe("DynamoDbTaskRepository", () => {
     ).toThrow(TypeError);
 
     const subject = repository();
-    subject.client.responses.push({ $metadata: {} });
+    subject.client.responses.push(getOutput(undefined), getOutput(pending()));
     await expect(subject.repository.get(taskId("none"))).resolves.toBeUndefined();
+    await expect(subject.repository.get(taskId("task"))).resolves.toEqual(pending());
     expect((subject.client.commands[0] as GetCommand).input.ConsistentRead).toBe(true);
 
-    await expect(
-      subject.repository.claim({
-        leaseDurationMs: 5,
-        now: timestamp(1),
-        schedulerShard: schedulerShard(0),
-        taskId: taskId("missing"),
-        workerId: workerId("worker"),
-      }),
-    ).resolves.toMatchObject({ kind: "not-claimable", reason: "missing" });
+    const malformedCodec: DynamoTaskDocumentCodec<Payload, Result, Checkpoint> = {
+      ...codec,
+      encode: (task) => ({ task, taskId: String(task.taskId) }),
+    };
+    await expect(repository(new FakeDynamoClient(), malformedCodec).repository.create(pending()))
+      .rejects.toThrow("canonical");
   });
 
-  it("creates atomically and resolves duplicate creation from the authoritative item", async () => {
+  it("creates atomically and resolves create conflicts from the authoritative item", async () => {
     const success = repository();
     success.client.responses.push({ $metadata: {} });
     await expect(success.repository.create(pending())).resolves.toMatchObject({ kind: "created" });
+    expect(success.client.commands[0]).toBeInstanceOf(PutCommand);
     expect((success.client.commands[0] as PutCommand).input.ConditionExpression).toContain(
       "attribute_not_exists",
     );
 
     const conflict = repository();
-    conflict.client.responses.push(conditionalFailure(), { $metadata: {}, Item: { task: pending() } });
+    conflict.client.responses.push(conditionalFailure(), getOutput(pending()));
     await expect(conflict.repository.create(pending())).resolves.toMatchObject({ kind: "exists" });
 
-    const missingAfterConflict = repository();
-    missingAfterConflict.client.responses.push(conditionalFailure(), { $metadata: {} });
-    await expect(missingAfterConflict.repository.create(pending())).rejects.toThrow("disappeared");
+    const disappeared = repository();
+    disappeared.client.responses.push(conditionalFailure(), getOutput(undefined));
+    await expect(disappeared.repository.create(pending())).rejects.toThrow("disappeared");
 
     const unavailable = repository();
     unavailable.client.responses.push(new Error("unavailable"));
     await expect(unavailable.repository.create(pending())).rejects.toThrow("unavailable");
   });
 
-  it("claims through a conditional full-item replacement and reports conflicts safely", async () => {
+  it("claims with one atomic UpdateItem and survives a concurrent watchdog cleanup", async () => {
     const subject = repository();
-    subject.client.responses.push({ $metadata: {}, Item: { task: pending() } }, { $metadata: {} });
-    await expect(
-      subject.repository.claim({
-        leaseDurationMs: 10,
-        now: timestamp(1),
-        schedulerShard: schedulerShard(0),
-        taskId: taskId("task"),
-        workerId: workerId("worker"),
-      }),
-    ).resolves.toMatchObject({ kind: "claimed", source: "pending" });
-    expect((subject.client.commands[1] as PutCommand).input.ConditionExpression).toContain(
-      "#version",
-    );
+    const afterCleanupAndClaim = running("task", 11, 0, 3);
+    subject.client.responses.push(getOutput(pending()), updateOutput(afterCleanupAndClaim));
 
-    const conflicted = repository();
-    const running: Task<Payload, Result, Checkpoint> = {
-      ...pending(),
-      executionEpoch: executionEpoch(1),
-      leaseExpiresAt: timestamp(10),
-      ownerId: workerId("other"),
-      scheduleVersion: scheduleVersion(2),
-      scheduler: {
-        at: timestamp(10),
-        reason: "LEASE_EXPIRY",
-        shard: schedulerShard(0),
-      },
-      state: "RUNNING",
-    };
-    conflicted.client.responses.push(
-      { $metadata: {}, Item: { task: pending() } },
+    await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "claimed",
+      source: "pending",
+      task: { scheduleVersion: scheduleVersion(3) },
+    });
+    const update = subject.client.commands[1];
+    expect(update).toBeInstanceOf(UpdateCommand);
+    expect((update as UpdateCommand).input.UpdateExpression).toContain(
+      "#version = #version + :one",
+    );
+    expect((update as UpdateCommand).input.ConditionExpression).toBe("#state = :pending");
+    expect((update as UpdateCommand).input.ReturnValues).toBe("ALL_NEW");
+    expect(subject.client.commands.some((command) => command instanceof PutCommand)).toBe(false);
+  });
+
+  it("never classifies a still-claimable conditional conflict as definitive", async () => {
+    for (const current of [pending(), retryWaiting("task", 1), running("task", 1)]) {
+      const subject = repository();
+      subject.client.responses.push(getOutput(current), conditionalFailure(), getOutput(current));
+      await expect(subject.repository.claim(claimInput)).rejects.toBeInstanceOf(
+        IndeterminateClaimConflictError,
+      );
+    }
+
+    const missing = repository();
+    missing.client.responses.push(getOutput(undefined));
+    await expect(missing.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "missing",
+    });
+    await expect(
+      repository().repository.claim({ ...claimInput, maxRecoveries: 0 }),
+    ).rejects.toThrow("maxRecoveries");
+  });
+
+  it("reports only authoritative not-claimable states after a conflict", async () => {
+    const active = repository();
+    active.client.responses.push(
+      getOutput(pending()),
       conditionalFailure(),
-      { $metadata: {}, Item: { task: running } },
+      getOutput(running("task", 10)),
+    );
+    await expect(active.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "lease-active",
+    });
+
+    const futureRetry = repository();
+    futureRetry.client.responses.push(getOutput(retryWaiting("task", 5)));
+    await expect(futureRetry.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "retry-not-due",
+    });
+
+    const terminal = repository();
+    terminal.client.responses.push(getOutput(succeeded()));
+    await expect(terminal.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "terminal",
+    });
+    const failedTerminal = repository();
+    failedTerminal.client.responses.push(getOutput(failed()));
+    await expect(failedTerminal.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "terminal",
+    });
+
+    for (const descriptorless of [retryWaiting("task", 5), running("task", 5)]) {
+      delete (descriptorless as { scheduler?: unknown }).scheduler;
+      const subject = repository();
+      subject.client.responses.push(getOutput(descriptorless));
+      await expect(subject.repository.claim(claimInput)).rejects.toBeInstanceOf(
+        IndeterminateClaimConflictError,
+      );
+    }
+
+    const missingDescriptor = retryWaiting("task", 5);
+    delete (missingDescriptor as { scheduler?: unknown }).scheduler;
+    const indeterminateRetry = repository();
+    indeterminateRetry.client.responses.push(
+      getOutput(pending()),
+      conditionalFailure(),
+      getOutput(missingDescriptor),
+    );
+    await expect(indeterminateRetry.repository.claim(claimInput)).rejects.toBeInstanceOf(
+      IndeterminateClaimConflictError,
+    );
+  });
+
+  it("claims due retries and expired leases using skew-padded eligibility", async () => {
+    const retry = repository();
+    const retryRunning = { ...running(), lastError: { code: "RETRY", message: "retry" } };
+    retry.client.responses.push(getOutput(retryWaiting("task", 5)), updateOutput(retryRunning));
+    await expect(
+      retry.repository.claim({ ...claimInput, eligibilityCutoff: timestamp(5), now: timestamp(6) }),
+    ).resolves.toMatchObject({ kind: "claimed", source: "retry" });
+
+    const recovery = repository();
+    recovery.client.responses.push(
+      getOutput(running("task", 5)),
+      updateOutput(running("task", 16, 1, 3)),
     );
     await expect(
-      conflicted.repository.claim({
-        leaseDurationMs: 10,
-        now: timestamp(1),
-        schedulerShard: schedulerShard(0),
-        taskId: taskId("task"),
-        workerId: workerId("worker"),
+      recovery.repository.claim({ ...claimInput, eligibilityCutoff: timestamp(5), now: timestamp(6) }),
+    ).resolves.toMatchObject({
+      kind: "claimed",
+      source: "expired-lease",
+      task: { recoveryCount: 1 },
+    });
+
+    const activeByPadding = repository();
+    activeByPadding.client.responses.push(getOutput(running("task", 5)));
+    await expect(
+      activeByPadding.repository.claim({
+        ...claimInput,
+        eligibilityCutoff: timestamp(4),
+        now: timestamp(6),
       }),
     ).resolves.toMatchObject({ kind: "not-claimable", reason: "lease-active" });
   });
 
-  it("mutates fenced execution state and rejects missing or conflicting updates", async () => {
-    const current = pending();
-    const claimedTask: Task<Payload, Result, Checkpoint> = {
-      ...current,
-      attempt: 1,
-      executionEpoch: executionEpoch(1),
-      leaseExpiresAt: timestamp(10),
-      ownerId: workerId("worker"),
-      scheduleVersion: scheduleVersion(2),
-      scheduler: {
-        at: timestamp(10),
-        reason: "LEASE_EXPIRY",
-        shard: schedulerShard(0),
-      },
-      state: "RUNNING",
-    };
+  it("terminates an expired task when its independent recovery budget is exhausted", async () => {
     const subject = repository();
     subject.client.responses.push(
-      { $metadata: {}, Item: { task: claimedTask } },
-      { $metadata: {} },
-      { $metadata: {}, Item: { task: claimedTask } },
-      { $metadata: {} },
-      { $metadata: {}, Item: { task: claimedTask } },
-      { $metadata: {} },
+      getOutput(running("task", 1, 2)),
+      updateOutput({
+        ...failed(),
+        lastError: {
+          code: "RECOVERY_LIMIT_REACHED",
+          message: "Task exceeded its recovery limit of 2",
+        },
+      } as Task<Payload, Result, Checkpoint>),
     );
-    const command = {
-      epoch: executionEpoch(1),
-      now: timestamp(1),
-      taskId: taskId("task"),
-      workerId: workerId("worker"),
-    };
-    await expect(subject.repository.checkpoint({ ...command, checkpoint: { step: 1 } })).resolves.toMatchObject({
-      kind: "applied",
-    });
-    await expect(subject.repository.heartbeat({ ...command, leaseDurationMs: 10 })).resolves.toMatchObject({
-      kind: "applied",
-    });
-    await expect(subject.repository.complete({ ...command, result: { value: "done" } })).resolves.toMatchObject({
-      kind: "applied",
+    await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "recovery-limit-reached",
+      task: { lastError: { code: "RECOVERY_LIMIT_REACHED" }, state: "FAILED" },
     });
 
+    const raced = repository();
+    raced.client.responses.push(
+      getOutput(running("task", 1, 2)),
+      conditionalFailure(),
+      getOutput(running("task", 10, 2)),
+    );
+    await expect(raced.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "lease-active",
+    });
+  });
+
+  it("writes checkpoints without replacing the item and fences worker mutations at the padded cutoff", async () => {
+    const checkpointed = { ...running(), checkpoint: { step: 1 } };
+    const subject = repository();
+    subject.client.responses.push(updateOutput(checkpointed));
+    await expect(
+      subject.repository.checkpoint({
+        ...fencedCommand,
+        checkpoint: { step: 1 },
+        leaseValidityCutoff: timestamp(2),
+      }),
+    ).resolves.toMatchObject({ kind: "applied", task: { checkpoint: { step: 1 } } });
+    const update = subject.client.commands[0] as UpdateCommand;
+    expect(update.input.UpdateExpression).toBe("SET #checkpoint = :checkpoint");
+    expect(update.input.ConditionExpression).toContain("#lease > :leaseCutoff");
+
+    const rejected = repository();
+    rejected.client.responses.push(conditionalFailure(), getOutput(succeeded()));
+    await expect(
+      rejected.repository.checkpoint({ ...fencedCommand, checkpoint: { step: 2 } }),
+    ).resolves.toMatchObject({ kind: "rejected", task: { state: "SUCCEEDED" } });
+
+    const undefinedCheckpoint = repository(new FakeDynamoClient(), {
+      ...codec,
+      encodeCheckpoint: () => undefined,
+    });
+    await expect(
+      undefinedCheckpoint.repository.checkpoint({
+        ...fencedCommand,
+        checkpoint: { step: 3 },
+      }),
+    ).rejects.toThrow("must not encode undefined");
+  });
+
+  it("heartbeats and completes with targeted atomic updates", async () => {
+    const heartbeat = repository();
+    heartbeat.client.responses.push(updateOutput(running("task", 11, 0, 3)));
+    await expect(
+      heartbeat.repository.heartbeat({
+        ...fencedCommand,
+        leaseDurationMs: 10,
+        schedulerShard: schedulerShard(0),
+      }),
+    ).resolves.toMatchObject({ kind: "applied", task: { leaseExpiresAt: timestamp(11) } });
+    expect((heartbeat.client.commands[0] as UpdateCommand).input.UpdateExpression).toContain(
+      "#version = #version + :one",
+    );
+
+    const completed = repository();
+    completed.client.responses.push(updateOutput(succeeded()));
+    await expect(
+      completed.repository.complete({ ...fencedCommand, result: { value: "done" } }),
+    ).resolves.toMatchObject({ kind: "applied", task: { state: "SUCCEEDED" } });
+    expect((completed.client.commands[0] as UpdateCommand).input.UpdateExpression).toContain(
+      "REMOVE #owner, #lease",
+    );
+
+    const rejected = repository();
+    rejected.client.responses.push(conditionalFailure(), getOutput(running()));
+    await expect(
+      rejected.repository.heartbeat({
+        ...fencedCommand,
+        leaseDurationMs: 10,
+        schedulerShard: schedulerShard(0),
+      }),
+    ).resolves.toMatchObject({ kind: "rejected" });
+  });
+
+  it("stores lastError and increments failureCount only for retryable failures", async () => {
+    const retry = repository();
+    retry.client.responses.push(getOutput(running()), updateOutput(retryWaiting()));
+    await expect(
+      retry.repository.fail({
+        ...fencedCommand,
+        error: { code: "RETRY", message: "retry" },
+        retryDelayMs: 4,
+        retryable: true,
+        schedulerShard: schedulerShard(0),
+      }),
+    ).resolves.toMatchObject({
+      kind: "retry-scheduled",
+      task: { failureCount: 1, lastError: { code: "RETRY" } },
+    });
+    expect((retry.client.commands[1] as UpdateCommand).input.UpdateExpression).toContain(
+      "#failureCount = #failureCount + :one",
+    );
+
+    const retryLimit = repository();
+    const oneFailure = { ...running(), failureCount: 1 };
+    retryLimit.client.responses.push(getOutput(oneFailure), updateOutput(failed("task", 2)));
+    await expect(
+      retryLimit.repository.fail({
+        ...fencedCommand,
+        error: { code: "RETRY", message: "retry" },
+        retryDelayMs: 0,
+        retryable: true,
+      }),
+    ).resolves.toMatchObject({ kind: "failed", task: { failureCount: 2 } });
+
+    const permanent = repository();
+    permanent.client.responses.push(getOutput(oneFailure), updateOutput(failed("task", 1)));
+    await expect(
+      permanent.repository.fail({
+        ...fencedCommand,
+        error: { code: "PERMANENT", message: "permanent" },
+        retryDelayMs: 0,
+        retryable: false,
+      }),
+    ).resolves.toMatchObject({ kind: "failed", task: { failureCount: 1 } });
+    expect((permanent.client.commands[1] as UpdateCommand).input.UpdateExpression).not.toContain(
+      "#failureCount = #failureCount + :one",
+    );
+    expect((permanent.client.commands[1] as UpdateCommand).input.UpdateExpression).not.toContain(
+      "#checkpoint",
+    );
+  });
+
+  it("rejects failed worker updates after an authoritative conflict", async () => {
+    for (const operation of ["complete", "fail"] as const) {
+      const subject = repository();
+      subject.client.responses.push(
+        ...(operation === "fail" ? [getOutput(running())] : []),
+        conditionalFailure(),
+        getOutput(succeeded()),
+      );
+      if (operation === "complete") {
+        await expect(
+          subject.repository.complete({ ...fencedCommand, result: { value: "done" } }),
+        ).resolves.toMatchObject({ kind: "rejected", task: { state: "SUCCEEDED" } });
+      } else {
+        await expect(
+          subject.repository.fail({
+            ...fencedCommand,
+            error: { code: "x", message: "x" },
+            retryDelayMs: 0,
+            retryable: false,
+          }),
+        ).resolves.toMatchObject({ kind: "rejected", task: { state: "SUCCEEDED" } });
+      }
+    }
+
     const missing = repository();
-    missing.client.responses.push({ $metadata: {} });
+    missing.client.responses.push(getOutput(undefined));
     await expect(
       missing.repository.fail({
-        ...command,
+        ...fencedCommand,
+        error: { code: "x", message: "x" },
+        retryDelayMs: 0,
+        retryable: false,
+      }),
+    ).resolves.toEqual({ kind: "rejected", task: undefined });
+
+    const overflow = repository();
+    overflow.client.responses.push(
+      getOutput({ ...running(), failureCount: Number.MAX_SAFE_INTEGER }),
+    );
+    await expect(
+      overflow.repository.fail({
+        ...fencedCommand,
+        error: { code: "x", message: "x" },
+        retryDelayMs: 0,
+        retryable: true,
+      }),
+    ).rejects.toThrow("safe integer");
+
+    const noScheduler = { ...running() };
+    delete (noScheduler as { scheduler?: unknown }).scheduler;
+    const missingShard = repository();
+    missingShard.client.responses.push(getOutput(noScheduler));
+    await expect(
+      missingShard.repository.fail({
+        ...fencedCommand,
         error: { code: "x", message: "x" },
         retryDelayMs: 1,
         retryable: true,
       }),
-    ).resolves.toMatchObject({ kind: "rejected", task: undefined });
+    ).rejects.toThrow("scheduler shard");
+
+    const invalidResult = repository();
+    invalidResult.client.responses.push(getOutput(running()), updateOutput(succeeded()));
+    await expect(
+      invalidResult.repository.fail({
+        ...fencedCommand,
+        error: { code: "x", message: "x" },
+        retryDelayMs: 1,
+        retryable: true,
+      }),
+    ).rejects.toThrow("invalid task state");
   });
 
-  it("queries paginated due GSI entries and only yields scheduler descriptors", async () => {
+  it("acquires every branch-specific dispatch lease with exact observed fields", async () => {
+    const cases: readonly (
+      | PendingTask<Payload>
+      | RetryWaitingTask<Payload, Checkpoint>
+      | RunningTask<Payload, Checkpoint>
+    )[] = [
+      pending(),
+      retryWaiting("task", 1),
+      running("task", 1),
+    ];
+    for (const candidateTask of cases) {
+      if (!candidateTask.scheduler) {
+        throw new Error("test setup failed");
+      }
+      const leased = {
+        ...candidateTask,
+        scheduleVersion: scheduleVersion(Number(candidateTask.scheduleVersion) + 1),
+        scheduler: { ...candidateTask.scheduler, at: timestamp(6) },
+      } as Task<Payload, Result, Checkpoint>;
+      const subject = repository();
+      subject.client.responses.push(updateOutput(leased));
+      await expect(
+        subject.repository.acquireDispatchLease({
+          candidate: { scheduler: candidateTask.scheduler, task: candidateTask },
+          dispatchLeaseDurationMs: 5,
+          now: timestamp(1),
+        }),
+      ).resolves.toMatchObject({
+        kind: "acquired",
+        lease: { expectedAt: timestamp(6), expectedShard: schedulerShard(0) },
+      });
+      const update = subject.client.commands[0] as UpdateCommand;
+      expect(update.input.ConditionExpression).toContain("#schedulerAt = :schedulerAt");
+    }
+  });
+
+  it("rejects stale or ineligible dispatch candidates without mutation", async () => {
+    const noScheduler = { ...pending() };
+    delete (noScheduler as { scheduler?: unknown }).scheduler;
+    const mismatched = pending();
+    const candidates = [
+      {
+        scheduler: pending().scheduler!,
+        task: noScheduler,
+      },
+      {
+        scheduler: { ...mismatched.scheduler!, shard: schedulerShard(1) },
+        task: mismatched,
+      },
+      {
+        scheduler: pending("task", 2).scheduler!,
+        task: pending("task", 2),
+      },
+      {
+        scheduler: { ...pending().scheduler!, reason: "RETRY" as const },
+        task: { ...pending(), scheduler: { ...pending().scheduler!, reason: "RETRY" as const } },
+      },
+      {
+        scheduler: { ...retryWaiting("task", 1).scheduler!, reason: "DISPATCH_WATCHDOG" as const },
+        task: {
+          ...retryWaiting("task", 1),
+          scheduler: {
+            ...retryWaiting("task", 1).scheduler!,
+            reason: "DISPATCH_WATCHDOG" as const,
+          },
+        },
+      },
+      {
+        scheduler: { ...pending().scheduler!, reason: "LEASE_EXPIRY" as const },
+        task: { ...pending(), scheduler: { ...pending().scheduler!, reason: "LEASE_EXPIRY" as const } },
+      },
+      {
+        scheduler: { ...running("task", 2).scheduler!, at: timestamp(1) },
+        task: {
+          ...running("task", 2),
+          scheduler: { ...running("task", 2).scheduler!, at: timestamp(1) },
+        },
+      },
+    ];
+    for (const candidate of candidates) {
+      const subject = repository();
+      await expect(
+        subject.repository.acquireDispatchLease({
+          candidate,
+          dispatchLeaseDurationMs: 5,
+          now: timestamp(1),
+        }),
+      ).resolves.toEqual({ kind: "not-acquired" });
+      expect(subject.client.commands).toEqual([]);
+    }
+
+    const conflict = repository();
+    conflict.client.responses.push(conditionalFailure());
+    await expect(
+      conflict.repository.acquireDispatchLease({
+        candidate: { scheduler: pending().scheduler!, task: pending() },
+        dispatchLeaseDurationMs: 5,
+        now: timestamp(1),
+      }),
+    ).resolves.toEqual({ kind: "not-acquired" });
+
+    const invalidLeaseResult = repository();
+    const cleared = { ...pending(), scheduleVersion: scheduleVersion(2) };
+    delete (cleared as { scheduler?: unknown }).scheduler;
+    invalidLeaseResult.client.responses.push(updateOutput(cleared));
+    await expect(
+      invalidLeaseResult.repository.acquireDispatchLease({
+        candidate: { scheduler: pending().scheduler!, task: pending() },
+        dispatchLeaseDurationMs: 5,
+        now: timestamp(1),
+      }),
+    ).rejects.toThrow("without a scheduler");
+  });
+
+  it("clears only the exact scheduler generation with one compare-and-remove", async () => {
+    const clearedTask = { ...pending(), scheduleVersion: scheduleVersion(2) };
+    delete (clearedTask as { scheduler?: unknown }).scheduler;
+    const success = repository();
+    success.client.responses.push(updateOutput(clearedTask));
+    await expect(success.repository.clearSchedulerDescriptor(watchdogCleanup)).resolves.toMatchObject({
+      cleared: true,
+    });
+    const update = success.client.commands[0] as UpdateCommand;
+    expect(update.input.ConditionExpression).toContain("#schedulerAt = :schedulerAt");
+    expect(update.input.UpdateExpression).toContain("REMOVE #schedulerReason");
+
+    const stale = repository();
+    stale.client.responses.push(conditionalFailure());
+    await expect(stale.repository.clearSchedulerDescriptor(watchdogCleanup)).resolves.toEqual({
+      cleared: false,
+    });
+  });
+
+  it("paginates bounded due queries and ignores stale terminal projections", async () => {
     const subject = repository();
     subject.client.responses.push(
       {
         $metadata: {},
-        Items: [
-          { task: pending("first", 1) },
-          { task: succeeded("terminal") },
-        ],
+        Items: [document(pending("first")), document(succeeded("terminal"))],
         LastEvaluatedKey: { taskId: "next" },
       },
-      { $metadata: {}, Items: [{ task: pending("second", 1) }] },
-      { $metadata: {} },
+      { $metadata: {}, Items: [document(pending("second"))] },
     );
     const results = [];
     for await (const candidate of subject.repository.listDue({
-      limit: 10,
+      limit: 2,
       now: timestamp(1),
       shard: schedulerShard(0),
     })) {
-      results.push(candidate);
+      results.push(candidate.task.taskId);
     }
-    expect(results).toHaveLength(2);
+    expect(results).toEqual([taskId("first"), taskId("second")]);
     expect(subject.client.commands).toHaveLength(2);
     expect((subject.client.commands[0] as QueryCommand).input.IndexName).toBe("scheduler-index");
-    const empty = [];
-    for await (const candidate of subject.repository.listDue({
-      limit: 10,
-      now: timestamp(1),
-      shard: schedulerShard(0),
-    })) {
-      empty.push(candidate);
-    }
-    expect(empty).toEqual([]);
 
-    const bounded = repository();
-    bounded.client.responses.push({
-      $metadata: {},
-      Items: [
-        { task: pending("one", 1) },
-        { task: pending("two", 1) },
-      ],
-      LastEvaluatedKey: { taskId: "next" },
-    });
-    const one = [];
-    for await (const candidate of bounded.repository.listDue({
+    const empty = repository();
+    empty.client.responses.push({ $metadata: {} });
+    const noResults = [];
+    for await (const candidate of empty.repository.listDue({
       limit: 1,
       now: timestamp(1),
       shard: schedulerShard(0),
     })) {
-      one.push(candidate);
+      noResults.push(candidate);
     }
-    expect(one).toHaveLength(1);
-    expect(bounded.client.commands).toHaveLength(1);
+    expect(noResults).toEqual([]);
+
     await expect(
       (async () => {
-        for await (const _candidate of bounded.repository.listDue({
+        for await (const _candidate of subject.repository.listDue({
           limit: 0,
           now: timestamp(1),
           shard: schedulerShard(0),
@@ -347,251 +804,140 @@ describe("DynamoDbTaskRepository", () => {
     ).rejects.toThrow("DueQuery.limit");
   });
 
-  it("leases dispatch descriptors only when the candidate is still current", async () => {
-    const noScheduler = { ...pending() };
-    delete (noScheduler as { scheduler?: unknown }).scheduler;
-    const noSchedulerRepository = repository();
+  it("atomically recycles only FAILED tasks and leaves checkpoint data untouched", async () => {
+    const failedWithCheckpoint = { ...failed(), checkpoint: { step: 7 } };
+    const recycled = {
+      ...pending("task", 11),
+      attempt: failedWithCheckpoint.attempt,
+      checkpoint: failedWithCheckpoint.checkpoint,
+      executionEpoch: failedWithCheckpoint.executionEpoch,
+      failureCount: 0,
+      lastError: failedWithCheckpoint.lastError,
+      recoveryCount: 0,
+      scheduleVersion: scheduleVersion(4),
+    };
+    const subject = repository();
+    subject.client.responses.push(updateOutput(recycled));
     await expect(
-      noSchedulerRepository.repository.acquireDispatchLease({
-        candidate: {
-          scheduler: pending().scheduler as NonNullable<PendingTask<Payload>["scheduler"]>,
-          task: noScheduler,
-        },
-        dispatchLeaseDurationMs: 5,
+      subject.repository.recycleFailed({
+        dispatchWatchdogTimeoutMs: 10,
         now: timestamp(1),
+        schedulerShard: schedulerShard(0),
+        taskId: taskId("task"),
+        taskType: taskType("email"),
       }),
-    ).resolves.toEqual({ kind: "not-acquired" });
-
-    const notDue = repository();
-    const candidate = pending("task", 2);
-    await expect(
-      notDue.repository.acquireDispatchLease({
-        candidate: { scheduler: candidate.scheduler as NonNullable<typeof candidate.scheduler>, task: candidate },
-        dispatchLeaseDurationMs: 5,
-        now: timestamp(1),
-      }),
-    ).resolves.toEqual({ kind: "not-acquired" });
-
-    const persisted = repository();
-    const due = pending();
-    persisted.client.responses.push({ $metadata: {} });
-    await expect(
-      persisted.repository.acquireDispatchLease({
-        candidate: { scheduler: due.scheduler as NonNullable<typeof due.scheduler>, task: due },
-        dispatchLeaseDurationMs: 5,
-        now: timestamp(1),
-      }),
-    ).resolves.toMatchObject({ kind: "acquired", task: { state: "PENDING" } });
+    ).resolves.toMatchObject({
+      kind: "recycled",
+      task: { checkpoint: { step: 7 }, state: "PENDING" },
+    });
+    const update = subject.client.commands[0] as UpdateCommand;
+    expect(update.input.ConditionExpression).toBe("#state = :failed AND #taskType = :taskType");
+    expect(update.input.UpdateExpression).toContain("#version = #version + :one");
+    expect(update.input.UpdateExpression).not.toContain("#checkpoint");
 
     const conflict = repository();
     conflict.client.responses.push(conditionalFailure());
     await expect(
-      conflict.repository.acquireDispatchLease({
-        candidate: { scheduler: due.scheduler as NonNullable<typeof due.scheduler>, task: due },
-        dispatchLeaseDurationMs: 5,
-        now: timestamp(1),
-      }),
-    ).resolves.toEqual({ kind: "not-acquired" });
-
-    const unavailable = repository();
-    unavailable.client.responses.push(new Error("unavailable"));
-    await expect(
-      unavailable.repository.acquireDispatchLease({
-        candidate: { scheduler: due.scheduler as NonNullable<typeof due.scheduler>, task: due },
-        dispatchLeaseDurationMs: 5,
-        now: timestamp(1),
-      }),
-    ).rejects.toThrow("unavailable");
-  });
-
-  it("conditionally clears scheduler descriptors without erasing newer state", async () => {
-    const missing = repository();
-    missing.client.responses.push({ $metadata: {} });
-    await expect(
-      missing.repository.clearSchedulerDescriptor({
-        expectedEpoch: executionEpoch(0),
-        expectedReason: "DISPATCH_WATCHDOG",
-        expectedState: "PENDING",
-        expectedVersion: scheduleVersion(1),
-        taskId: taskId("task"),
-      }),
-    ).resolves.toEqual({ cleared: false });
-
-    const stale = repository();
-    stale.client.responses.push({ $metadata: {}, Item: { task: pending() } });
-    await expect(
-      stale.repository.clearSchedulerDescriptor({
-        expectedEpoch: executionEpoch(0),
-        expectedReason: "DISPATCH_WATCHDOG",
-        expectedState: "PENDING",
-        expectedVersion: scheduleVersion(99),
-        taskId: taskId("task"),
-      }),
-    ).resolves.toEqual({ cleared: false });
-
-    const success = repository();
-    success.client.responses.push({ $metadata: {}, Item: { task: pending() } }, { $metadata: {} });
-    await expect(
-      success.repository.clearSchedulerDescriptor({
-        expectedEpoch: executionEpoch(0),
-        expectedReason: "DISPATCH_WATCHDOG",
-        expectedState: "PENDING",
-        expectedVersion: scheduleVersion(1),
-        taskId: taskId("task"),
-      }),
-    ).resolves.toMatchObject({ cleared: true, task: { state: "PENDING" } });
-
-    const conflict = repository();
-    conflict.client.responses.push(
-      { $metadata: {}, Item: { task: pending() } },
-      conditionalFailure(),
-    );
-    await expect(
-      conflict.repository.clearSchedulerDescriptor({
-        expectedEpoch: executionEpoch(0),
-        expectedReason: "DISPATCH_WATCHDOG",
-        expectedState: "PENDING",
-        expectedVersion: scheduleVersion(1),
-        taskId: taskId("task"),
-      }),
-    ).resolves.toEqual({ cleared: false });
-  });
-
-  it("preserves fencing across every worker mutation and safely rejects races", async () => {
-    const operations = [
-      {
-        invoke: (subject: DynamoDbTaskRepository<Payload, Result, Checkpoint>) =>
-          subject.checkpoint({ ...command, checkpoint: { step: 1 } }),
-        label: "checkpoint",
-      },
-      {
-        invoke: (subject: DynamoDbTaskRepository<Payload, Result, Checkpoint>) =>
-          subject.complete({ ...command, result: { value: "done" } }),
-        label: "complete",
-      },
-      {
-        invoke: (subject: DynamoDbTaskRepository<Payload, Result, Checkpoint>) =>
-          subject.fail({
-            ...command,
-            error: { code: "retry", message: "retry" },
-            retryDelayMs: 1,
-            retryable: true,
-          }),
-        label: "fail",
-      },
-      {
-        invoke: (subject: DynamoDbTaskRepository<Payload, Result, Checkpoint>) =>
-          subject.heartbeat({ ...command, leaseDurationMs: 5 }),
-        label: "heartbeat",
-      },
-    ];
-
-    for (const operation of operations) {
-      const missing = repository();
-      missing.client.responses.push({ $metadata: {} });
-      await expect(operation.invoke(missing.repository)).resolves.toMatchObject({
-        kind: "rejected",
-        task: undefined,
-      });
-
-      const nonRunning = repository();
-      nonRunning.client.responses.push({ $metadata: {}, Item: { task: pending() } });
-      await expect(operation.invoke(nonRunning.repository)).resolves.toMatchObject({
-        kind: "rejected",
-        task: { state: "PENDING" },
-      });
-
-      const staleFence = repository();
-      staleFence.client.responses.push({ $metadata: {}, Item: { task: running() } });
-      const staleCommand = operation.label === "checkpoint"
-        ? (target: DynamoDbTaskRepository<Payload, Result, Checkpoint>) => target.checkpoint({ ...command, checkpoint: { step: 1 }, epoch: executionEpoch(2) })
-        : operation.label === "complete"
-          ? (target: DynamoDbTaskRepository<Payload, Result, Checkpoint>) => target.complete({ ...command, result: { value: "done" }, epoch: executionEpoch(2) })
-          : operation.label === "fail"
-            ? (target: DynamoDbTaskRepository<Payload, Result, Checkpoint>) => target.fail({ ...command, error: { code: "x", message: "x" }, epoch: executionEpoch(2), retryDelayMs: 1, retryable: true })
-            : (target: DynamoDbTaskRepository<Payload, Result, Checkpoint>) => target.heartbeat({ ...command, epoch: executionEpoch(2), leaseDurationMs: 1 });
-      await expect(staleCommand(staleFence.repository)).resolves.toMatchObject({ kind: "rejected" });
-
-      const raced = repository();
-      raced.client.responses.push(
-        { $metadata: {}, Item: { task: running() } },
-        conditionalFailure(),
-        { $metadata: {}, Item: { task: running("task", 20) } },
-      );
-      await expect(operation.invoke(raced.repository)).resolves.toMatchObject({ kind: "rejected" });
-    }
-
-    const failed = repository();
-    failed.client.responses.push({ $metadata: {}, Item: { task: running() } }, { $metadata: {} });
-    await expect(
-      failed.repository.fail({
-        ...command,
-        error: { code: "fatal", message: "fatal" },
-        retryDelayMs: 0,
-        retryable: false,
-      }),
-    ).resolves.toMatchObject({ kind: "failed" });
-  });
-
-  it("classifies claim conflicts from the latest authoritative record", async () => {
-    const states: readonly [string, Task<Payload, Result, Checkpoint> | undefined, string][] = [
-      ["missing", undefined, "missing"],
-      ["terminal", succeeded(), "terminal"],
-      [
-        "failed",
-        (() => {
-          const { scheduler: _scheduler, ...base } = pending();
-          return { ...base, lastError: { code: "x", message: "x" }, state: "FAILED" };
-        })(),
-        "terminal",
-      ],
-      ["pending", pending(), "lease-active"],
-      [
-        "retry-not-due",
-        {
-          ...pending(),
-          nextAttemptAt: timestamp(10),
-          scheduler: { at: timestamp(10), reason: "RETRY", shard: schedulerShard(0) },
-          state: "RETRY_WAIT",
-        },
-        "retry-not-due",
-      ],
-      [
-        "retry-now-owned",
-        {
-          ...pending(),
-          nextAttemptAt: timestamp(1),
-          scheduler: { at: timestamp(1), reason: "RETRY", shard: schedulerShard(0) },
-          state: "RETRY_WAIT",
-        },
-        "lease-active",
-      ],
-      ["running", running(), "lease-active"],
-    ];
-    for (const [_name, current, reason] of states) {
-      const subject = repository();
-      subject.client.responses.push(
-        { $metadata: {}, Item: { task: pending() } },
-        conditionalFailure(),
-        current === undefined ? { $metadata: {} } : { $metadata: {}, Item: { task: current } },
-      );
-      await expect(subject.repository.claim({
-        leaseDurationMs: 5,
+      conflict.repository.recycleFailed({
+        dispatchWatchdogTimeoutMs: 10,
         now: timestamp(1),
         schedulerShard: schedulerShard(0),
         taskId: taskId("task"),
-        workerId: workerId("worker"),
-      })).resolves.toMatchObject({ kind: "not-claimable", reason });
+        taskType: taskType("email"),
+      }),
+    ).resolves.toEqual({ kind: "not-recycled" });
+
+    const invalid = repository();
+    invalid.client.responses.push(updateOutput(succeeded()));
+    await expect(
+      invalid.repository.recycleFailed({
+        dispatchWatchdogTimeoutMs: 10,
+        now: timestamp(1),
+        schedulerShard: schedulerShard(0),
+        taskId: taskId("task"),
+        taskType: taskType("email"),
+      }),
+    ).rejects.toThrow("invalid PENDING");
+  });
+
+  it("fails closed on unavailable or malformed UpdateItem responses", async () => {
+    const unavailable = repository();
+    unavailable.client.responses.push(getOutput(pending()), new Error("unavailable"));
+    await expect(unavailable.repository.claim(claimInput)).rejects.toThrow("unavailable");
+
+    const missingAttributes = repository();
+    missingAttributes.client.responses.push(getOutput(pending()), { $metadata: {} });
+    await expect(missingAttributes.repository.claim(claimInput)).rejects.toThrow("ALL_NEW");
+
+    const invalidClaim = repository();
+    invalidClaim.client.responses.push(getOutput(pending()), updateOutput(succeeded()));
+    await expect(invalidClaim.repository.claim(claimInput)).rejects.toThrow("invalid RUNNING");
+  });
+
+  it("covers definitive post-conflict explanations and invalid recovery results", async () => {
+    const postConflictStates = [
+      undefined,
+      succeeded(),
+      failed(),
+      retryWaiting("task", 5),
+    ] as const;
+    for (const current of postConflictStates) {
+      const subject = repository();
+      subject.client.responses.push(getOutput(pending()), conditionalFailure(), getOutput(current));
+      if (current === undefined) {
+        await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+          kind: "not-claimable",
+          reason: "missing",
+        });
+      } else if (current.state === "RETRY_WAIT") {
+        await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+          kind: "not-claimable",
+          reason: "retry-not-due",
+        });
+      } else {
+        await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+          kind: "not-claimable",
+          reason: "terminal",
+        });
+      }
     }
 
-    const terminalBeforeWrite = repository();
-    terminalBeforeWrite.client.responses.push({ $metadata: {}, Item: { task: succeeded() } });
-    await expect(terminalBeforeWrite.repository.claim({
-      leaseDurationMs: 5,
-      now: timestamp(1),
-      schedulerShard: schedulerShard(0),
-      taskId: taskId("task"),
-      workerId: workerId("worker"),
-    })).resolves.toMatchObject({ kind: "not-claimable", reason: "terminal" });
+    const wrongRetryDescriptor = {
+      ...retryWaiting("task", 5),
+      scheduler: {
+        ...retryWaiting("task", 5).scheduler!,
+        reason: "LEASE_EXPIRY" as const,
+      },
+    };
+    const indeterminate = repository();
+    indeterminate.client.responses.push(
+      getOutput(pending()),
+      conditionalFailure(),
+      getOutput(wrongRetryDescriptor),
+    );
+    await expect(indeterminate.repository.claim(claimInput)).rejects.toBeInstanceOf(
+      IndeterminateClaimConflictError,
+    );
+
+    const runningWithoutDescriptor = { ...running("task", 5) };
+    delete (runningWithoutDescriptor as { scheduler?: unknown }).scheduler;
+    const indeterminateRunning = repository();
+    indeterminateRunning.client.responses.push(
+      getOutput(pending()),
+      conditionalFailure(),
+      getOutput(runningWithoutDescriptor),
+    );
+    await expect(indeterminateRunning.repository.claim(claimInput)).rejects.toBeInstanceOf(
+      IndeterminateClaimConflictError,
+    );
+
+    const invalidRecovery = repository();
+    invalidRecovery.client.responses.push(
+      getOutput(running("task", 1, 2)),
+      updateOutput(succeeded()),
+    );
+    await expect(invalidRecovery.repository.claim(claimInput)).rejects.toThrow(
+      "Recovery-limit update",
+    );
   });
 });

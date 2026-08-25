@@ -17,3 +17,5 @@ java -cp "$TLA2TOOLS_JAR" tlc2.TLC \
 java -cp "$TLA2TOOLS_JAR" tlc2.TLC \
   -config WorkerFrameworkProgress.cfg -workers 2 WorkerFramework.tla
 
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC \
+  -config WorkerFrameworkStress.cfg -workers 2 WorkerFramework.tla

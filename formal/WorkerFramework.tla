@@ -19,6 +19,7 @@ CONSTANTS Workers,
           MaxTimestamp,
           MaxEpoch,
           MaxFailures,
+          MaxRecoveries,
           MaxQueue,
           MaxGeneration,
           WatchdogDelay,
@@ -29,11 +30,14 @@ CONSTANTS Workers,
 ASSUME /\ Workers # {}
        /\ MaxTime >= 2
        /\ MaxTimestamp >= MaxTime + LeaseDuration + RetryDelay + DispatchLeaseDuration
+       /\ MaxTimestamp >= MaxTime + WatchdogDelay
        /\ MaxEpoch >= 2
        /\ MaxFailures >= 1
+       /\ MaxRecoveries >= 1
        /\ MaxQueue >= 2
        /\ MaxGeneration >= 8
        /\ WatchdogDelay >= 1
+       /\ WatchdogDelay <= MaxTimestamp
        /\ RetryDelay >= 1
        /\ LeaseDuration >= 1
        /\ DispatchLeaseDuration >= 1
@@ -72,6 +76,7 @@ NoDispatch ==
   [ kind            |-> Nil,
     expectedState   |-> Nil,
     expectedReason  |-> Nil,
+    expectedAt      |-> NoTime,
     expectedVersion |-> NoEpoch,
     expectedEpoch   |-> NoEpoch ]
 
@@ -79,6 +84,7 @@ DispatchType ==
   [ kind            : DispatchKinds \cup {Nil},
     expectedState   : States \cup {Nil},
     expectedReason  : Reasons \cup {Nil},
+    expectedAt      : Timestamps,
     expectedVersion : NoEpoch..MaxGeneration,
     expectedEpoch   : NoEpoch..MaxEpoch ]
 
@@ -97,6 +103,7 @@ VARIABLES now,
           queue,
           streamPending,
           dispatch,
+          dispatchAccepted,
           workerMode,
           workerEpoch,
           checkpointEpoch,
@@ -118,6 +125,7 @@ vars == << now,
            queue,
            streamPending,
            dispatch,
+           dispatchAccepted,
            workerMode,
            workerEpoch,
            checkpointEpoch,
@@ -132,6 +140,21 @@ Claimable ==
      /\ nextAt <= now
   \/ /\ state = Running
      /\ leaseAt <= now
+     /\ recoveries < MaxRecoveries
+
+RecoveryExhausted ==
+  /\ state = Running
+  /\ leaseAt <= now
+  /\ recoveries >= MaxRecoveries
+
+DefinitiveNotClaimable ==
+  \/ state \in TerminalStates
+  \/ /\ state = RetryWait
+     /\ nextAt > now
+     /\ schedReason = Retry
+  \/ /\ state = Running
+     /\ leaseAt > now
+     /\ schedReason = Lease
 
 SchedulerEligible ==
   \/ /\ schedReason = Watchdog
@@ -157,10 +180,11 @@ Stale(w) ==
   /\ workerMode[w] = Executing
   /\ workerEpoch[w] < epoch
 
-NewDispatch(kind, version) ==
+NewDispatch(kind, version, expectedAt) ==
   [ kind            |-> kind,
     expectedState   |-> state,
     expectedReason  |-> schedReason,
+    expectedAt      |-> expectedAt,
     expectedVersion |-> version,
     expectedEpoch   |-> epoch ]
 
@@ -169,6 +193,7 @@ Matches(d) ==
   /\ schedReason = d.expectedReason
   /\ scheduleVersion = d.expectedVersion
   /\ epoch = d.expectedEpoch
+  /\ schedAt = d.expectedAt
 
 CanClearDispatch ==
   /\ dispatch.expectedReason # Nil
@@ -190,6 +215,7 @@ Init ==
   /\ queue = 0
   /\ streamPending = TRUE
   /\ dispatch = NoDispatch
+  /\ dispatchAccepted = FALSE
   /\ workerMode = [w \in Workers |-> Idle]
   /\ workerEpoch = [w \in Workers |-> NoEpoch]
   /\ checkpointEpoch = NoEpoch
@@ -204,7 +230,8 @@ StartStreamDispatch ==
   /\ streamPending
   /\ dispatch.kind = Nil
   /\ state = Pending
-  /\ dispatch' = NewDispatch(StreamDispatch, scheduleVersion)
+  /\ dispatch' = NewDispatch(StreamDispatch, scheduleVersion, schedAt)
+  /\ dispatchAccepted' = FALSE
   /\ streamPending' = FALSE
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
@@ -221,7 +248,11 @@ StartReconcilerDispatch ==
   /\ schedAt <= now
   /\ SchedulerEligible
   /\ scheduleVersion < MaxGeneration
-  /\ dispatch' = NewDispatch(ReconcilerDispatch, scheduleVersion + 1)
+  /\ dispatch' = NewDispatch(
+       ReconcilerDispatch,
+       scheduleVersion + 1,
+       now + DispatchLeaseDuration)
+  /\ dispatchAccepted' = FALSE
   /\ schedAt' = now + DispatchLeaseDuration
   /\ scheduleVersion' = scheduleVersion + 1
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
@@ -230,22 +261,32 @@ StartReconcilerDispatch ==
                    resultEpoch >>
 
 (*
-This is a successful, durable SendMessage. If the exact descriptor still
-matches, cleanup is safe. A claim/heartbeat/retry/completion changes its
-version first, causing cleanup to preserve the newer descriptor.
+This is a successful, durable SendMessage. Cleanup is deliberately a separate
+action so Claim can occur after queue acceptance and before compare-and-remove.
 *)
-PublishAndMaybeClear ==
+PublishDispatch ==
   /\ dispatch.kind # Nil
+  /\ ~dispatchAccepted
   /\ queue < MaxQueue
-  /\ CanClearDispatch => scheduleVersion < MaxGeneration
   /\ queue' = queue + 1
+  /\ dispatchAccepted' = TRUE
+  /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
+                   attempts, recoveries, schedReason, schedAt,
+                   scheduleVersion, streamPending, dispatch, workerMode,
+                   workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
+
+CleanupDispatch ==
+  /\ dispatch.kind # Nil
+  /\ dispatchAccepted
+  /\ CanClearDispatch => scheduleVersion < MaxGeneration
   /\ dispatch' = NoDispatch
+  /\ dispatchAccepted' = FALSE
   /\ schedReason' = IF CanClearDispatch THEN Nil ELSE schedReason
   /\ schedAt' = IF CanClearDispatch THEN NoTime ELSE schedAt
   /\ scheduleVersion' =
        IF CanClearDispatch THEN scheduleVersion + 1 ELSE scheduleVersion
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
-                   attempts, recoveries, streamPending, workerMode,
+                   attempts, recoveries, queue, streamPending, workerMode,
                    workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
 
 (*
@@ -254,7 +295,20 @@ The task descriptor remains; after a reconciler lease expires it is due again.
 *)
 DropDispatch ==
   /\ dispatch.kind # Nil
+  /\ ~dispatchAccepted
   /\ dispatch' = NoDispatch
+  /\ dispatchAccepted' = FALSE
+  /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
+                   attempts, recoveries, schedReason, schedAt,
+                   scheduleVersion, queue, streamPending, workerMode,
+                   workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
+
+(* An accepted send is durable even if its dispatcher crashes before cleanup. *)
+AbandonCleanup ==
+  /\ dispatch.kind # Nil
+  /\ dispatchAccepted
+  /\ dispatch' = NoDispatch
+  /\ dispatchAccepted' = FALSE
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
                    scheduleVersion, queue, streamPending, workerMode,
@@ -271,7 +325,7 @@ DuplicateDelivery ==
   /\ queue' = queue + 1
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
-                   scheduleVersion, streamPending, dispatch, workerMode,
+                   scheduleVersion, streamPending, dispatch, dispatchAccepted, workerMode,
                    workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
 
 (*
@@ -298,17 +352,53 @@ Claim(w) ==
   /\ queue' = queue - 1
   /\ workerMode' = [workerMode EXCEPT ![w] = Executing]
   /\ workerEpoch' = [workerEpoch EXCEPT ![w] = epoch + 1]
-  /\ UNCHANGED << now, failures, streamPending, dispatch, checkpointEpoch,
+  /\ UNCHANGED << now, failures, streamPending, dispatch, dispatchAccepted, checkpointEpoch,
                    externalEpoch, resultEpoch >>
 
 DiscardMessage ==
   /\ queue > 0
-  /\ ~Claimable
+  /\ DefinitiveNotClaimable
   /\ queue' = queue - 1
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
-                   scheduleVersion, streamPending, dispatch, workerMode,
+                   scheduleVersion, streamPending, dispatch, dispatchAccepted, workerMode,
                    workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
+
+ExhaustRecovery ==
+  /\ queue > 0
+  /\ RecoveryExhausted
+  /\ scheduleVersion < MaxGeneration
+  /\ state' = Failed
+  /\ owner' = Nil
+  /\ leaseAt' = NoTime
+  /\ nextAt' = NoTime
+  /\ schedReason' = Nil
+  /\ schedAt' = NoTime
+  /\ scheduleVersion' = scheduleVersion + 1
+  /\ queue' = queue - 1
+  /\ UNCHANGED << now, epoch, failures, attempts, recoveries, streamPending,
+                   dispatch, dispatchAccepted, workerMode, workerEpoch,
+                   checkpointEpoch, externalEpoch, resultEpoch >>
+
+(*
+FAILED is closed to the execution protocol. An explicit administrative recycle
+is the sole exception: it preserves checkpointEpoch and execution history,
+resets the two independent failure budgets, and installs a fresh watchdog
+generation. Publication remains a separate, crashable action.
+*)
+RecycleFailed ==
+  /\ state = Failed
+  /\ scheduleVersion < MaxGeneration
+  /\ state' = Pending
+  /\ failures' = 0
+  /\ recoveries' = 0
+  /\ schedReason' = Watchdog
+  /\ schedAt' = now + WatchdogDelay
+  /\ scheduleVersion' = scheduleVersion + 1
+  /\ streamPending' = TRUE
+  /\ UNCHANGED << now, epoch, owner, leaseAt, nextAt, attempts, queue,
+                   dispatch, dispatchAccepted, workerMode, workerEpoch,
+                   checkpointEpoch, externalEpoch, resultEpoch >>
 
 Heartbeat(w) ==
   /\ w \in Workers
@@ -319,17 +409,16 @@ Heartbeat(w) ==
   /\ schedAt' = now + LeaseDuration
   /\ scheduleVersion' = scheduleVersion + 1
   /\ UNCHANGED << now, state, epoch, owner, nextAt, failures, attempts,
-                   recoveries, queue, streamPending, dispatch, workerMode,
+                   recoveries, queue, streamPending, dispatch, dispatchAccepted, workerMode,
                    workerEpoch, checkpointEpoch, externalEpoch, resultEpoch >>
 
 Checkpoint(w) ==
   /\ w \in Workers
   /\ LeaseCurrent(w)
-  /\ checkpointEpoch # epoch
   /\ checkpointEpoch' = epoch
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
-                   scheduleVersion, queue, streamPending, dispatch,
+                   scheduleVersion, queue, streamPending, dispatch, dispatchAccepted,
                    workerMode, workerEpoch, externalEpoch, resultEpoch >>
 
 CommitExternal(w) ==
@@ -339,7 +428,7 @@ CommitExternal(w) ==
   /\ externalEpoch' = epoch
   /\ UNCHANGED << now, state, epoch, owner, leaseAt, nextAt, failures,
                    attempts, recoveries, schedReason, schedAt,
-                   scheduleVersion, queue, streamPending, dispatch,
+                   scheduleVersion, queue, streamPending, dispatch, dispatchAccepted,
                    workerMode, workerEpoch, checkpointEpoch, resultEpoch >>
 
 Complete(w) ==
@@ -356,7 +445,7 @@ Complete(w) ==
   /\ resultEpoch' = epoch
   /\ workerMode' = [workerMode EXCEPT ![w] = Idle]
   /\ UNCHANGED << now, epoch, failures, attempts, recoveries, queue,
-                   streamPending, dispatch, workerEpoch, checkpointEpoch,
+                   streamPending, dispatch, dispatchAccepted, workerEpoch, checkpointEpoch,
                    externalEpoch >>
 
 RetryableFailure(w) ==
@@ -375,7 +464,7 @@ RetryableFailure(w) ==
   /\ scheduleVersion' = scheduleVersion + 1
   /\ workerMode' = [workerMode EXCEPT ![w] = Idle]
   /\ UNCHANGED << now, epoch, attempts, recoveries, queue, streamPending,
-                   dispatch, workerEpoch, checkpointEpoch, externalEpoch,
+                   dispatch, dispatchAccepted, workerEpoch, checkpointEpoch, externalEpoch,
                    resultEpoch >>
 
 TerminalFailure(w) ==
@@ -393,7 +482,7 @@ TerminalFailure(w) ==
   /\ scheduleVersion' = scheduleVersion + 1
   /\ workerMode' = [workerMode EXCEPT ![w] = Idle]
   /\ UNCHANGED << now, epoch, attempts, recoveries, queue, streamPending,
-                   dispatch, workerEpoch, checkpointEpoch, externalEpoch,
+                   dispatch, dispatchAccepted, workerEpoch, checkpointEpoch, externalEpoch,
                    resultEpoch >>
 
 NonRetryableFailure(w) ==
@@ -409,7 +498,7 @@ NonRetryableFailure(w) ==
   /\ scheduleVersion' = scheduleVersion + 1
   /\ workerMode' = [workerMode EXCEPT ![w] = Idle]
   /\ UNCHANGED << now, epoch, failures, attempts, recoveries, queue,
-                   streamPending, dispatch, workerEpoch, checkpointEpoch,
+                   streamPending, dispatch, dispatchAccepted, workerEpoch, checkpointEpoch,
                    externalEpoch, resultEpoch >>
 
 Tick ==
@@ -417,16 +506,20 @@ Tick ==
   /\ now' = now + 1
   /\ UNCHANGED << state, epoch, owner, leaseAt, nextAt, failures, attempts,
                    recoveries, schedReason, schedAt, scheduleVersion, queue,
-                   streamPending, dispatch, workerMode, workerEpoch,
+                   streamPending, dispatch, dispatchAccepted, workerMode, workerEpoch,
                    checkpointEpoch, externalEpoch, resultEpoch >>
 
 Next ==
   \/ StartStreamDispatch
   \/ StartReconcilerDispatch
-  \/ PublishAndMaybeClear
+  \/ PublishDispatch
+  \/ CleanupDispatch
   \/ DropDispatch
+  \/ AbandonCleanup
   \/ DuplicateDelivery
   \/ DiscardMessage
+  \/ ExhaustRecovery
+  \/ RecycleFailed
   \/ Tick
   \/ \E w \in Workers :
        \/ Claim(w)
@@ -446,7 +539,8 @@ The full Next relation above remains the safety model.
 ProgressNext ==
   \/ StartStreamDispatch
   \/ StartReconcilerDispatch
-  \/ PublishAndMaybeClear
+  \/ PublishDispatch
+  \/ CleanupDispatch
   \/ DuplicateDelivery
   \/ DiscardMessage
   \/ Tick
@@ -461,7 +555,8 @@ ProgressSpec ==
   /\ [][ProgressNext]_vars
   /\ WF_vars(StartStreamDispatch)
   /\ WF_vars(StartReconcilerDispatch)
-  /\ WF_vars(PublishAndMaybeClear)
+  /\ WF_vars(PublishDispatch)
+  /\ WF_vars(CleanupDispatch)
   /\ WF_vars(Tick)
   /\ \A w \in Workers :
        /\ WF_vars(Claim(w))
@@ -477,18 +572,24 @@ TypeOK ==
   /\ failures \in Nat
   /\ attempts \in Nat
   /\ recoveries \in Nat
+  /\ recoveries <= MaxRecoveries
   /\ schedReason \in Reasons \cup {Nil}
   /\ schedAt \in Timestamps
   /\ scheduleVersion \in Generations
   /\ queue \in 0..MaxQueue
   /\ streamPending \in BOOLEAN
   /\ dispatch \in DispatchType
+  /\ dispatchAccepted \in BOOLEAN
   /\ workerMode \in [Workers -> Modes]
   /\ workerEpoch \in [Workers -> NoEpoch..MaxEpoch]
   /\ checkpointEpoch \in NoEpoch..MaxEpoch
   /\ externalEpoch \in NoEpoch..MaxEpoch
   /\ resultEpoch \in NoEpoch..MaxEpoch
   /\ (schedReason = Nil) = (schedAt = NoTime)
+
+DispatchLifecycle ==
+  /\ dispatchAccepted => dispatch.kind # Nil
+  /\ dispatch.kind = Nil => ~dispatchAccepted
 
 StateShape ==
   /\ state = Pending =>
@@ -551,16 +652,29 @@ SchedulerChangesAreVersioned ==
 EpochIsMonotonic == [][epoch' >= epoch]_vars
 
 NoEarlyRetryClaim ==
-  \A w \in Workers :
-    [][(Claim(w) /\ state = RetryWait) => nextAt <= now]_vars
+  [][\A w \in Workers :
+       (Claim(w) /\ state = RetryWait) => nextAt <= now]_vars
 
-TerminalIsImmutable ==
-  [][Terminal =>
-       /\ state' = state
+SucceededIsImmutable ==
+  [][state = Succeeded =>
+       /\ state' = Succeeded
        /\ epoch' = epoch
        /\ resultEpoch' = resultEpoch
        /\ schedReason' = Nil
        /\ schedAt' = NoTime]_vars
+
+FailedExitIsAdministrativeRecycle ==
+  [][(state = Failed /\ state' # Failed) => RecycleFailed]_vars
+
+RecyclePreservesCheckpointAndHistory ==
+  [][RecycleFailed =>
+       /\ checkpointEpoch' = checkpointEpoch
+       /\ epoch' = epoch
+       /\ attempts' = attempts
+       /\ failures' = 0
+       /\ recoveries' = 0
+       /\ schedReason' = Watchdog
+       /\ scheduleVersion' = scheduleVersion + 1]_vars
 
 EventuallySucceeds == <>(state = Succeeded)
 

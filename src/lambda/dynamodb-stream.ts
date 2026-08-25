@@ -28,7 +28,7 @@ export interface LambdaDynamoDbStreamBatchResponse {
 
 export interface LambdaDynamoDbStreamHandlerDependencies<P, R, C> {
   /** The runtime role that sends accepted initial tasks to the work queue. */
-  readonly dispatcher: InitialTaskDispatcher<P>;
+  readonly dispatcher: InitialTaskDispatcher<P, C>;
   /** Must be the same codec used by the DynamoDB task repository. */
   readonly taskDocumentCodec: DynamoTaskDocumentCodec<P, R, C>;
 }
@@ -37,9 +37,9 @@ export type LambdaDynamoDbStreamHandler = (
   event: LambdaDynamoDbStreamEvent,
 ) => Promise<LambdaDynamoDbStreamBatchResponse>;
 
-interface DispatchEntry<P> {
+interface DispatchEntry<P, C> {
   readonly itemIdentifier: string;
-  readonly task: PendingTask<P>;
+  readonly task: PendingTask<P, C>;
 }
 
 const SQS_BATCH_LIMIT = 10;
@@ -55,7 +55,7 @@ function sequenceNumber(record: LambdaDynamoDbStreamRecord): string {
 function initialTask<P, R, C>(
   record: LambdaDynamoDbStreamRecord,
   codec: DynamoTaskDocumentCodec<P, R, C>,
-): PendingTask<P> | undefined {
+): PendingTask<P, C> | undefined {
   if (record.eventName !== "INSERT") {
     return undefined;
   }
@@ -86,7 +86,7 @@ export function createLambdaDynamoDbStreamHandler<P, R, C>(
 ): LambdaDynamoDbStreamHandler {
   return async (event) => {
     const failures: LambdaDynamoDbBatchItemFailure[] = [];
-    const dispatches: DispatchEntry<P>[] = [];
+    const dispatches: DispatchEntry<P, C>[] = [];
 
     for (const record of event.Records) {
       const itemIdentifier = sequenceNumber(record);

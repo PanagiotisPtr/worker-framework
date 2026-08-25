@@ -81,6 +81,13 @@ const tasks: readonly Task<Payload, Result, Checkpoint>[] = [
     scheduler: { at: timestamp(5), reason: "DISPATCH_WATCHDOG", shard: schedulerShard(1) },
     state: "PENDING",
   },
+  {
+    ...base,
+    checkpoint: { cursor: 1 },
+    lastError: { code: "RECYCLED", message: "operator recycled the task" },
+    scheduler: { at: timestamp(5), reason: "DISPATCH_WATCHDOG", shard: schedulerShard(1) },
+    state: "PENDING",
+  },
   { ...base, state: "PENDING" },
   {
     ...base,
@@ -92,6 +99,7 @@ const tasks: readonly Task<Payload, Result, Checkpoint>[] = [
   },
   {
     ...base,
+    lastError: { code: "RETRY", message: "previous attempt failed" },
     leaseExpiresAt: timestamp(8),
     ownerId: workerId("worker"),
     scheduler: { at: timestamp(8), reason: "LEASE_EXPIRY", shard: schedulerShard(1) },
@@ -99,15 +107,29 @@ const tasks: readonly Task<Payload, Result, Checkpoint>[] = [
   },
   {
     ...base,
+    leaseExpiresAt: timestamp(8),
+    ownerId: workerId("worker"),
+    state: "RUNNING",
+  },
+  {
+    ...base,
     checkpoint: { cursor: 3 },
+    lastError: { code: "RETRY", message: "try again" },
     nextAttemptAt: timestamp(9),
     scheduler: { at: timestamp(9), reason: "RETRY", shard: schedulerShard(1) },
     state: "RETRY_WAIT",
   },
   {
     ...base,
+    lastError: { code: "RETRY", message: "try again" },
     nextAttemptAt: timestamp(9),
     scheduler: { at: timestamp(9), reason: "RETRY", shard: schedulerShard(1) },
+    state: "RETRY_WAIT",
+  },
+  {
+    ...base,
+    lastError: { code: "RETRY", message: "try again" },
+    nextAttemptAt: timestamp(9),
     state: "RETRY_WAIT",
   },
   { ...base, result: { delivered: true }, state: "SUCCEEDED" },
@@ -117,6 +139,12 @@ const tasks: readonly Task<Payload, Result, Checkpoint>[] = [
     state: "FAILED",
   },
   { ...base, lastError: { code: "FAILED", message: "nope" }, state: "FAILED" },
+  {
+    ...base,
+    checkpoint: { cursor: 4 },
+    lastError: { code: "FAILED", message: "resume later" },
+    state: "FAILED",
+  },
 ];
 
 describe("createDynamoTaskDocumentCodec", () => {
@@ -143,24 +171,40 @@ describe("createDynamoTaskDocumentCodec", () => {
     const invalid = [
       null,
       { ...valid, attempt: -1 },
+      { ...valid, maxFailures: 0 },
       { ...valid, taskId: "" },
       { ...valid, taskType: "other" },
       { ...valid, payload: { wrong: true } },
       { ...valid, payload: undefined },
       { ...valid, payload: ["array"] },
       { ...valid, state: "UNKNOWN" },
+      { ...valid, schedulerReason: 1 },
+      { ...valid, schedulerReason: "UNKNOWN" },
+      { ...valid, schedulerAt: undefined },
       { ...valid, scheduler: { at: 1, reason: "UNKNOWN", shard: 1 } },
       { ...valid, scheduler: { at: 1, reason: "RETRY", shard: 1 } },
+      { ...valid, scheduler: { at: Number(valid.schedulerAt), reason: "RETRY", shard: 1 } },
+      { ...valid, scheduler: { at: Number(valid.schedulerAt), reason: valid.schedulerReason, shard: 2 } },
       { ...valid, scheduler: { reason: "RETRY" } },
+      {
+        ...valid,
+        schedulerAt: undefined,
+        schedulerReason: undefined,
+        schedulerShard: undefined,
+        scheduler: { at: 5, reason: "DISPATCH_WATCHDOG", shard: 1 },
+      },
+      { ...valid, scheduler: undefined, schedulerReason: "RETRY" },
       { ...valid, state: "RUNNING" },
       {
-        ...createDynamoTaskDocumentCodec(definition).encode(tasks[2] as Task<Payload, Result, Checkpoint>),
+        ...createDynamoTaskDocumentCodec(definition).encode(tasks[3] as Task<Payload, Result, Checkpoint>),
         ownerId: "",
       },
       { ...valid, state: "RETRY_WAIT" },
       { ...valid, state: "SUCCEEDED", scheduler: valid.scheduler, result: { delivered: true } },
       { ...valid, state: "FAILED", scheduler: valid.scheduler, lastError: { code: "x", message: "x" } },
       { ...valid, state: "FAILED", scheduler: undefined, lastError: { code: 1, message: "x" } },
+      { ...valid, state: "FAILED", schedulerAt: undefined, schedulerReason: undefined, schedulerShard: undefined, lastError: { code: "x", message: 1 } },
+      { ...valid, state: "FAILED", schedulerAt: undefined, schedulerReason: undefined, schedulerShard: undefined, lastError: { code: "x", message: "x", details: 1 } },
       { ...valid, state: "FAILED", scheduler: undefined, lastError: { code: "x", message: "x", details: [] } },
     ];
     for (const item of invalid) {
@@ -168,6 +212,13 @@ describe("createDynamoTaskDocumentCodec", () => {
         DynamoTaskDocumentCodecError,
       );
     }
+
+    expect(codec.encodeCheckpoint({ cursor: 4 })).toEqual({ cursor: 4 });
+    expect(codec.encodeResult({ delivered: true })).toEqual({ delivered: true });
+    expect(codec.encodeTaskError({ code: "x", message: "x" })).toEqual({
+      code: "x",
+      message: "x",
+    });
   });
 
   it("requires a checkpoint codec whenever persisted checkpoint state exists", () => {
@@ -178,12 +229,12 @@ describe("createDynamoTaskDocumentCodec", () => {
       taskType: "email",
     });
     const codec = createDynamoTaskDocumentCodec(withoutCheckpoint);
-    const checkpointed = tasks[2] as Task<Payload, Result, Checkpoint>;
+    const checkpointed = tasks[3] as Task<Payload, Result, Checkpoint>;
     expect(() => codec.encode(checkpointed)).toThrow("checkpoint");
     const item = createDynamoTaskDocumentCodec(definition).encode(checkpointed);
     expect(() => codec.decode(item)).toThrow("checkpoint");
     const retryItem = createDynamoTaskDocumentCodec(definition).encode(
-      tasks[4] as Task<Payload, Result, Checkpoint>,
+      tasks[6] as Task<Payload, Result, Checkpoint>,
     );
     expect(() => codec.decode(retryItem)).toThrow("checkpoint");
   });
@@ -266,7 +317,7 @@ describe("createDynamoTaskDocumentCodec", () => {
       taskType: "email",
     });
     const codec = createDynamoTaskDocumentCodec(throwingCheckpointDefinition);
-    for (const task of [tasks[2], tasks[4]]) {
+    for (const task of [tasks[3], tasks[6]]) {
       const item = createDynamoTaskDocumentCodec(definition).encode(
         task as Task<Payload, Result, Checkpoint>,
       );

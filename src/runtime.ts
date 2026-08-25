@@ -32,17 +32,24 @@ export interface EnqueueOptions {
   readonly taskId?: TaskId;
 }
 
-export interface TaskClient<P> {
+export interface TaskClient<P, C = never> {
   /** Persists a task and leaves its initial notification to a stream dispatcher. */
-  readonly create: (payload: P, options?: EnqueueOptions) => Promise<PendingTask<P>>;
-  readonly enqueue: (payload: P, options?: EnqueueOptions) => Promise<EnqueueTaskResult<P>>;
+  readonly create: (payload: P, options?: EnqueueOptions) => Promise<PendingTask<P, C>>;
+  readonly enqueue: (payload: P, options?: EnqueueOptions) => Promise<EnqueueTaskResult<P, C>>;
 }
 
 /** Role used by a durable change-data-capture source after task creation. */
-export interface InitialTaskDispatcher<P> {
+export interface InitialTaskDispatcher<P, C = never> {
   readonly dispatch: (
-    tasks: readonly PendingTask<P>[],
+    tasks: readonly PendingTask<P, C>[],
   ) => Promise<readonly InitialBatchPublishResult[]>;
+}
+
+export interface TaskAdministrator<P, C = never> {
+  /** Re-opens only FAILED work, preserving its checkpoint and republishing it. */
+  readonly recycleFailed: (
+    taskId: TaskId,
+  ) => Promise<import("./framework.js").RecycleFailedTaskResult<P, C>>;
 }
 
 export interface WorkerExecutor {
@@ -57,8 +64,9 @@ export interface Reconciler {
 }
 
 export interface WorkerRuntime<P, R, C> {
-  readonly client: TaskClient<P>;
-  readonly initialDispatcher: InitialTaskDispatcher<P>;
+  readonly admin: TaskAdministrator<P, C>;
+  readonly client: TaskClient<P, C>;
+  readonly initialDispatcher: InitialTaskDispatcher<P, C>;
   readonly reconciler: Reconciler;
   readonly worker: WorkerExecutor;
 }
@@ -104,6 +112,9 @@ export function createWorkerRuntime<P, R, C>(
 ): WorkerRuntime<P, R, C> {
   const framework = new WorkerFramework(frameworkDependencies(dependencies));
   return {
+    admin: {
+      recycleFailed: async (nextTaskId) => framework.recycleFailedTask(nextTaskId),
+    },
     client: {
       create: async (payload, options) =>
         framework.createTask({

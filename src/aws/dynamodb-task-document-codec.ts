@@ -50,6 +50,14 @@ function nonNegativeInteger(value: Record<string, unknown>, name: string): numbe
   return field;
 }
 
+function positiveInteger(value: Record<string, unknown>, name: string): number {
+  const field = value[name];
+  if (typeof field !== "number" || !Number.isSafeInteger(field) || field <= 0) {
+    return fail(`${name} must be a positive safe integer`);
+  }
+  return field;
+}
+
 function jsonValue(value: unknown, name: string, ancestors: ReadonlySet<object> = new Set()): JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") {
     return value;
@@ -110,21 +118,39 @@ function encoded<T>(codec: Codec<T>, value: T, name: string): JsonValue {
 }
 
 function scheduler(value: Record<string, unknown>): SchedulerDescriptor | undefined {
-  const raw = value.scheduler;
-  if (raw === undefined) {
+  const present = ["schedulerAt", "schedulerReason", "schedulerShard"].filter(
+    (name) => value[name] !== undefined,
+  );
+  if (present.length === 0) {
+    if (value.scheduler !== undefined) {
+      return fail("legacy scheduler requires the canonical scheduler descriptor fields");
+    }
     return undefined;
   }
-  const descriptor = record(raw, "scheduler");
-  const reason = stringField(descriptor, "reason");
+  if (present.length !== 3) {
+    return fail("scheduler descriptor fields must be all present or all absent");
+  }
+  const reason = stringField(value, "schedulerReason");
   if (reason !== "DISPATCH_WATCHDOG" && reason !== "LEASE_EXPIRY" && reason !== "RETRY") {
-    return fail("scheduler.reason is invalid");
+    return fail("schedulerReason is invalid");
   }
   try {
-    return {
-      at: timestamp(nonNegativeInteger(descriptor, "at")),
+    const result: SchedulerDescriptor = {
+      at: timestamp(nonNegativeInteger(value, "schedulerAt")),
       reason,
-      shard: schedulerShard(nonNegativeInteger(descriptor, "shard")),
+      shard: schedulerShard(nonNegativeInteger(value, "schedulerShard")),
     };
+    if (value.scheduler !== undefined) {
+      const legacy = record(value.scheduler, "scheduler");
+      if (
+        nonNegativeInteger(legacy, "at") !== Number(result.at) ||
+        stringField(legacy, "reason") !== result.reason ||
+        nonNegativeInteger(legacy, "shard") !== Number(result.shard)
+      ) {
+        return fail("legacy scheduler object does not match the scheduler descriptor fields");
+      }
+    }
+    return result;
   } catch {
     return fail("scheduler is invalid");
   }
@@ -162,11 +188,6 @@ function schedulerFields(descriptor: SchedulerDescriptor | undefined): Record<st
     return {};
   }
   return {
-    scheduler: {
-      at: Number(descriptor.at),
-      reason: descriptor.reason,
-      shard: Number(descriptor.shard),
-    },
     schedulerAt: Number(descriptor.at),
     schedulerReason: descriptor.reason,
     schedulerShard: Number(descriptor.shard),
@@ -209,7 +230,7 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
           attempt: nonNegativeInteger(value, "attempt"),
           executionEpoch: executionEpoch(nonNegativeInteger(value, "executionEpoch")),
           failureCount: nonNegativeInteger(value, "failureCount"),
-          maxFailures: nonNegativeInteger(value, "maxFailures"),
+          maxFailures: positiveInteger(value, "maxFailures"),
           payload: decoded(definition.payloadCodec, value.payload, "payload"),
           recoveryCount: nonNegativeInteger(value, "recoveryCount"),
           scheduleVersion: scheduleVersion(nonNegativeInteger(value, "scheduleVersion")),
@@ -229,15 +250,22 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
           if (descriptor !== undefined && descriptor.reason !== "DISPATCH_WATCHDOG") {
             return fail("PENDING tasks can only have a dispatch-watchdog descriptor");
           }
-          return { ...base, ...taskScheduler(descriptor), state: "PENDING" };
+          return {
+            ...base,
+            ...optionalCheckpoint(value, definition.checkpointCodec),
+            ...(value.lastError === undefined ? {} : { lastError: taskError(value.lastError) }),
+            ...taskScheduler(descriptor),
+            state: "PENDING",
+          };
         case "RUNNING": {
-          if (descriptor?.reason !== "LEASE_EXPIRY") {
-            return fail("RUNNING tasks require a lease-expiry scheduler descriptor");
+          if (descriptor !== undefined && descriptor.reason !== "LEASE_EXPIRY") {
+            return fail("RUNNING tasks can only have a lease-expiry scheduler descriptor");
           }
           try {
             return {
               ...base,
               ...optionalCheckpoint(value, definition.checkpointCodec),
+              ...(value.lastError === undefined ? {} : { lastError: taskError(value.lastError) }),
               leaseExpiresAt: timestamp(nonNegativeInteger(value, "leaseExpiresAt")),
               ownerId: workerId(stringField(value, "ownerId")),
               ...taskScheduler(descriptor),
@@ -251,12 +279,13 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
           }
         }
         case "RETRY_WAIT": {
-          if (descriptor?.reason !== "RETRY") {
-            return fail("RETRY_WAIT tasks require a retry scheduler descriptor");
+          if (descriptor !== undefined && descriptor.reason !== "RETRY") {
+            return fail("RETRY_WAIT tasks can only have a retry scheduler descriptor");
           }
           return {
             ...base,
             ...optionalCheckpoint(value, definition.checkpointCodec),
+            lastError: taskError(value.lastError),
             nextAttemptAt: timestamp(nonNegativeInteger(value, "nextAttemptAt")),
             ...taskScheduler(descriptor),
             state: "RETRY_WAIT",
@@ -271,11 +300,20 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
           if (descriptor !== undefined) {
             return fail("FAILED tasks cannot have a scheduler descriptor");
           }
-          return { ...base, lastError: taskError(value.lastError), state: "FAILED" };
+          return {
+            ...base,
+            ...optionalCheckpoint(value, definition.checkpointCodec),
+            lastError: taskError(value.lastError),
+            state: "FAILED",
+          };
         default:
           return fail("state is invalid");
       }
     },
+    encodeCheckpoint: (checkpoint) =>
+      encodedCheckpoint(definition.checkpointCodec, checkpoint),
+    encodeResult: (result) => encoded(definition.resultCodec, result, "result"),
+    encodeTaskError: (error) => taskError(error),
     encode: (task) => {
       if (task.taskType !== definition.taskType) {
         return fail(`taskType ${task.taskType} does not match ${definition.taskType}`);
@@ -293,13 +331,22 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
       };
       switch (task.state) {
         case "PENDING":
-          return { ...base, ...schedulerFields(task.scheduler), state: task.state };
-        case "RUNNING":
           return {
             ...base,
             ...(task.checkpoint === undefined
               ? {}
               : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+            ...(task.lastError === undefined ? {} : { lastError: taskError(task.lastError) }),
+            ...schedulerFields(task.scheduler),
+            state: task.state,
+          };
+        case "RUNNING":
+          return {
+            ...base,
+            ...(task.checkpoint === undefined
+              ? {}
+                : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+            ...(task.lastError === undefined ? {} : { lastError: taskError(task.lastError) }),
             leaseExpiresAt: Number(task.leaseExpiresAt),
             ownerId: String(task.ownerId),
             ...schedulerFields(task.scheduler),
@@ -310,7 +357,8 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
             ...base,
             ...(task.checkpoint === undefined
               ? {}
-              : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+                : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+            lastError: taskError(task.lastError),
             nextAttemptAt: Number(task.nextAttemptAt),
             ...schedulerFields(task.scheduler),
             state: task.state,
@@ -318,7 +366,14 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
         case "SUCCEEDED":
           return { ...base, result: encoded(definition.resultCodec, task.result, "result"), state: task.state };
         case "FAILED":
-          return { ...base, lastError: taskError(task.lastError), state: task.state };
+          return {
+            ...base,
+            ...(task.checkpoint === undefined
+              ? {}
+              : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+            lastError: taskError(task.lastError),
+            state: task.state,
+          };
       }
     },
   };

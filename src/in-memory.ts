@@ -1,4 +1,5 @@
-import { addMilliseconds, epochValue, executionEpoch, hasScheduler, scheduleVersion, timestampValue, type BaseTask, type ClaimedTask, type FailedTask, type FencedWriteResult, type PendingTask, type RetryWaitingTask, type RunningTask, type ScheduleVersion, type SchedulerDescriptor, type SucceededTask, type Task, type TaskId, type Timestamp } from "./contracts.js";
+import { addMilliseconds, epochValue, executionEpoch, hasScheduler, scheduleVersion, timestampValue, type BaseTask, type ClaimedTask, type FailedTask, type FencedWriteResult, type PendingTask, type RetryWaitingTask, type RunningTask, type ScheduleVersion, type SchedulerDescriptor, type SucceededTask, type Task, type TaskError, type TaskId, type Timestamp } from "./contracts.js";
+import { IndeterminateClaimError } from "./repository.js";
 import type {
   CheckpointCommand,
   Claimed,
@@ -14,12 +15,14 @@ import type {
   FailResult,
   FencedCommand,
   HeartbeatCommand,
+  RecycleFailedCommand,
+  RecycleFailedResult,
   SchedulerCandidate,
   SchedulerCleanupResult,
   TaskRepository,
 } from "./repository.js";
 
-type SchedulableTask<P, R, C> = PendingTask<P> | RetryWaitingTask<P, C> | RunningTask<P, C>;
+type SchedulableTask<P, R, C> = PendingTask<P, C> | RetryWaitingTask<P, C> | RunningTask<P, C>;
 
 function nextVersion(value: ScheduleVersion): ScheduleVersion {
   return scheduleVersion(Number(value) + 1);
@@ -39,12 +42,12 @@ function baseOf<P, R, C>(task: Task<P, R, C>): BaseTask<P> {
   };
 }
 
-function checkpointOf<P, R, C>(task: Task<P, R, C>): C | undefined {
-  if (task.state === "RUNNING" || task.state === "RETRY_WAIT") {
-    return task.checkpoint;
-  }
+function checkpointOf<P, R, C>(task: SchedulableTask<P, R, C>): C | undefined {
+  return task.checkpoint;
+}
 
-  return undefined;
+function lastErrorOf<P, R, C>(task: SchedulableTask<P, R, C>): TaskError | undefined {
+  return task.lastError;
 }
 
 function scheduleFor(
@@ -56,10 +59,10 @@ function scheduleFor(
   return { at, reason, shard };
 }
 
-function withScheduler<P>(
-  task: PendingTask<P>,
+function withScheduler<P, C>(
+  task: PendingTask<P, C>,
   scheduler: SchedulerDescriptor,
-): PendingTask<P>;
+): PendingTask<P, C>;
 function withScheduler<P, C>(
   task: RetryWaitingTask<P, C>,
   scheduler: SchedulerDescriptor,
@@ -88,7 +91,7 @@ function withScheduler<P, R, C>(
   }
 }
 
-function withoutScheduler<P>(task: PendingTask<P>): PendingTask<P>;
+function withoutScheduler<P, C>(task: PendingTask<P, C>): PendingTask<P, C>;
 function withoutScheduler<P, C>(
   task: RetryWaitingTask<P, C>,
 ): RetryWaitingTask<P, C>;
@@ -125,7 +128,8 @@ function isFenced<P, R, C>(
     task?.state === "RUNNING" &&
     task.ownerId === command.workerId &&
     task.executionEpoch === command.epoch &&
-    timestampValue(command.now) < timestampValue(task.leaseExpiresAt)
+    timestampValue(command.leaseValidityCutoff ?? command.now) <
+      timestampValue(task.leaseExpiresAt)
   );
 }
 
@@ -157,29 +161,31 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       task.scheduleVersion !== input.candidate.task.scheduleVersion ||
       task.scheduler.reason !== input.candidate.scheduler.reason ||
       task.scheduler.at !== input.candidate.scheduler.at ||
-      timestampValue(task.scheduler.at) > timestampValue(input.now) ||
-      !this.isSchedulerEligible(task, input.now)
+      task.scheduler.shard !== input.candidate.scheduler.shard ||
+      timestampValue(task.scheduler.at) >
+        timestampValue(input.eligibilityCutoff ?? input.now) ||
+      !this.isSchedulerEligible(task, input.eligibilityCutoff ?? input.now)
     ) {
       return { kind: "not-acquired" };
     }
 
-    const updated = withScheduler(
-      task,
-      scheduleFor(
-        task.taskId,
-        task.scheduler.reason,
-        addMilliseconds(input.now, input.dispatchLeaseDurationMs),
-        task.scheduler.shard,
-      ),
+    const leasedScheduler = scheduleFor(
+      task.taskId,
+      task.scheduler.reason,
+      addMilliseconds(input.now, input.dispatchLeaseDurationMs),
+      task.scheduler.shard,
     );
+    const updated = withScheduler(task, leasedScheduler);
     this.tasks.set(updated.taskId, updated);
 
     return {
       kind: "acquired",
       lease: {
+        expectedAt: leasedScheduler.at,
         expectedEpoch: updated.executionEpoch,
         expectedReason: task.scheduler.reason,
         expectedState: updated.state,
+        expectedShard: leasedScheduler.shard,
         expectedVersion: updated.scheduleVersion,
         taskId: updated.taskId,
       },
@@ -191,7 +197,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     input: CheckpointCommand<C>,
   ): Promise<FencedWriteResult<P, C, R>> {
     const current = this.tasks.get(input.taskId);
-    if (!isFenced(current, input) || current.scheduler === undefined) {
+    if (!isFenced(current, input)) {
       return { kind: "rejected", task: current };
     }
 
@@ -204,6 +210,10 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
   }
 
   public async claim(input: ClaimInput): Promise<ClaimResult<P, R, C>> {
+    const maxRecoveries = input.maxRecoveries;
+    if (!Number.isSafeInteger(maxRecoveries) || maxRecoveries <= 0) {
+      throw new TypeError("ClaimInput.maxRecoveries must be a positive safe integer");
+    }
     const current = this.tasks.get(input.taskId);
     if (current === undefined) {
       return { kind: "not-claimable", reason: "missing", task: undefined };
@@ -213,13 +223,40 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       case "PENDING":
         return this.claimTask(current, input, "pending");
       case "RETRY_WAIT":
-        if (timestampValue(current.nextAttemptAt) > timestampValue(input.now)) {
+        if (
+          timestampValue(current.nextAttemptAt) >
+          timestampValue(input.eligibilityCutoff ?? input.now)
+        ) {
+          if (!hasScheduler(current) || current.scheduler.reason !== "RETRY") {
+            throw new IndeterminateClaimError(input.taskId);
+          }
           return { kind: "not-claimable", reason: "retry-not-due", task: current };
         }
         return this.claimTask(current, input, "retry");
       case "RUNNING":
-        if (timestampValue(current.leaseExpiresAt) > timestampValue(input.now)) {
+        if (
+          timestampValue(current.leaseExpiresAt) >
+          timestampValue(input.eligibilityCutoff ?? input.now)
+        ) {
+          if (!hasScheduler(current) || current.scheduler.reason !== "LEASE_EXPIRY") {
+            throw new IndeterminateClaimError(input.taskId);
+          }
           return { kind: "not-claimable", reason: "lease-active", task: current };
+        }
+        if (current.recoveryCount >= maxRecoveries) {
+          const failed: FailedTask<P, C> = {
+            ...baseOf(current),
+            ...(current.checkpoint === undefined ? {} : { checkpoint: current.checkpoint }),
+            failureCount: current.failureCount,
+            lastError: {
+              code: "RECOVERY_LIMIT_REACHED",
+              message: `Task exceeded its recovery limit of ${maxRecoveries}`,
+            },
+            scheduleVersion: nextVersion(current.scheduleVersion),
+            state: "FAILED",
+          };
+          this.tasks.set(failed.taskId, failed);
+          return { kind: "recovery-limit-reached", task: failed };
         }
         return this.claimTask(current, input, "expired-lease");
       case "FAILED":
@@ -239,7 +276,9 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       current.state !== input.expectedState ||
       current.executionEpoch !== input.expectedEpoch ||
       current.scheduleVersion !== input.expectedVersion ||
-      current.scheduler.reason !== input.expectedReason
+      current.scheduler.reason !== input.expectedReason ||
+      current.scheduler.at !== input.expectedAt ||
+      current.scheduler.shard !== input.expectedShard
     ) {
       return { cleared: false };
     }
@@ -256,7 +295,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined }
   > {
     const current = this.tasks.get(input.taskId);
-    if (!isFenced(current, input) || current.scheduler === undefined) {
+    if (!isFenced(current, input)) {
       return { kind: "rejected", task: current };
     }
 
@@ -270,7 +309,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     return { kind: "applied", task: completed };
   }
 
-  public async create(task: PendingTask<P>): Promise<CreateTaskResult<P, R, C>> {
+  public async create(task: PendingTask<P, C>): Promise<CreateTaskResult<P, R, C>> {
     const existing = this.tasks.get(task.taskId);
     if (existing !== undefined) {
       return { kind: "exists", task: existing };
@@ -282,24 +321,29 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
 
   public async fail(input: FailCommand): Promise<FailResult<P, R, C>> {
     const current = this.tasks.get(input.taskId);
-    if (!isFenced(current, input) || current.scheduler === undefined) {
+    if (!isFenced(current, input)) {
       return { kind: "rejected", task: current };
     }
 
-    const failureCount = current.failureCount + 1;
+    const failureCount = current.failureCount + (input.retryable ? 1 : 0);
     if (input.retryable && failureCount < current.maxFailures) {
+      const shard = input.schedulerShard ?? current.scheduler?.shard;
+      if (shard === undefined) {
+        throw new Error("A retry transition requires a scheduler shard");
+      }
       const nextAttemptAt = addMilliseconds(input.now, input.retryDelayMs);
       const retry: RetryWaitingTask<P, C> = {
         ...baseOf(current),
         ...(current.checkpoint === undefined ? {} : { checkpoint: current.checkpoint }),
         failureCount,
+        lastError: input.error,
         nextAttemptAt,
         scheduleVersion: nextVersion(current.scheduleVersion),
         scheduler: scheduleFor(
           current.taskId,
           "RETRY",
           nextAttemptAt,
-          current.scheduler.shard,
+          shard,
         ),
         state: "RETRY_WAIT",
       };
@@ -307,8 +351,9 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return { kind: "retry-scheduled", task: retry };
     }
 
-    const failed: FailedTask<P> = {
+    const failed: FailedTask<P, C> = {
       ...baseOf(current),
+      ...(current.checkpoint === undefined ? {} : { checkpoint: current.checkpoint }),
       failureCount,
       lastError: input.error,
       scheduleVersion: nextVersion(current.scheduleVersion),
@@ -326,7 +371,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     input: HeartbeatCommand,
   ): Promise<FencedWriteResult<P, C, R>> {
     const current = this.tasks.get(input.taskId);
-    if (!isFenced(current, input) || current.scheduler === undefined) {
+    if (!isFenced(current, input)) {
       return { kind: "rejected", task: current };
     }
 
@@ -339,7 +384,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
         current.taskId,
         "LEASE_EXPIRY",
         addMilliseconds(input.now, input.leaseDurationMs),
-        current.scheduler.shard,
+        input.schedulerShard,
       ),
     );
     this.tasks.set(updated.taskId, updated);
@@ -368,24 +413,54 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     }
   }
 
+  public async recycleFailed(
+    input: RecycleFailedCommand,
+  ): Promise<RecycleFailedResult<P, R, C>> {
+    const current = this.tasks.get(input.taskId);
+    if (current === undefined) {
+      return { kind: "not-recycled" };
+    }
+    if (current.state !== "FAILED" || current.taskType !== input.taskType) {
+      return { kind: "not-recycled" };
+    }
+
+    const recycled: PendingTask<P, C> = {
+      ...baseOf(current),
+      ...(current.checkpoint === undefined ? {} : { checkpoint: current.checkpoint }),
+      failureCount: 0,
+      lastError: current.lastError,
+      recoveryCount: 0,
+      scheduleVersion: nextVersion(current.scheduleVersion),
+      scheduler: scheduleFor(
+        current.taskId,
+        "DISPATCH_WATCHDOG",
+        addMilliseconds(input.now, input.dispatchWatchdogTimeoutMs),
+        input.schedulerShard,
+      ),
+      state: "PENDING",
+    };
+    this.tasks.set(recycled.taskId, recycled);
+    return { kind: "recycled", task: recycled };
+  }
+
   private claimTask(
-    current: PendingTask<P> | RetryWaitingTask<P, C> | RunningTask<P, C>,
+    current: PendingTask<P, C> | RetryWaitingTask<P, C> | RunningTask<P, C>,
     input: ClaimInput,
     source: "expired-lease" | "pending" | "retry",
   ): Claimed<P, C> {
-    const previousScheduler = current.scheduler;
-
     const nextExecutionEpoch = executionEpoch(epochValue(current.executionEpoch) + 1);
     const checkpoint = checkpointOf(current);
+    const previousLastError = lastErrorOf(current);
     const scheduler = scheduleFor(
       current.taskId,
       "LEASE_EXPIRY",
       addMilliseconds(input.now, input.leaseDurationMs),
-      previousScheduler?.shard ?? input.schedulerShard,
+      input.schedulerShard,
     );
     const running: ClaimedTask<P, C> = {
       ...baseOf(current),
       ...(checkpoint === undefined ? {} : { checkpoint }),
+      ...(previousLastError === undefined ? {} : { lastError: previousLastError }),
       attempt: current.attempt + 1,
       executionEpoch: nextExecutionEpoch,
       leaseExpiresAt: addMilliseconds(input.now, input.leaseDurationMs),

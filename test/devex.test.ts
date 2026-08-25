@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createAwsWorkerRuntime,
+  createDynamoTaskDocumentCodec,
   createLambdaEmfMetricSink,
   createLambdaSqsHandler,
   createScheduledReconcilerHandler,
@@ -33,10 +34,12 @@ type Result = { readonly value: string };
 type Checkpoint = { readonly cursor: number };
 
 const configuration = createWorkerFrameworkConfiguration({
+  clockSkewAllowanceMs: 0,
   dispatchLeaseDurationMs: 5,
   dispatchWatchdogTimeoutMs: 5,
   leaseDurationMs: 10,
   maxFailures: 2,
+  maxRecoveries: 2,
   maxRetryDelayMs: 100,
   queueUrl: "https://sqs.example.test/queue",
   retryBaseDelayMs: 10,
@@ -239,6 +242,30 @@ describe("developer experience facades", () => {
     });
     expect(recoveryQueue.published).toEqual(["due"]);
 
+    const { scheduler: _scheduler, ...failedBase } = pending("admin-task");
+    const adminQueue = new RecordingQueue();
+    const adminRuntime = createWorkerRuntime({
+      clock: { now: () => timestamp(0) },
+      configuration,
+      repository: new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+        {
+          ...failedBase,
+          checkpoint: { cursor: 4 },
+          failureCount: 2,
+          lastError: { code: "FAILED", message: "manual retry" },
+          state: "FAILED",
+        },
+      ]),
+      task: definition,
+      workerId: workerId("admin"),
+      workQueue: adminQueue,
+    });
+    await expect(adminRuntime.admin.recycleFailed(taskId("admin-task"))).resolves.toMatchObject({
+      kind: "recycled",
+      task: { checkpoint: { cursor: 4 }, state: "PENDING" },
+    });
+    expect(adminQueue.published).toEqual(["admin-task"]);
+
     const defaultRuntime = createWorkerRuntime({
       configuration,
       repository: new InMemoryTaskRepository<Payload, Result, Checkpoint>(),
@@ -360,8 +387,7 @@ describe("developer experience facades", () => {
       send: async (_command: unknown): Promise<unknown> => ({ $metadata: {} }),
     } as SqsCommandClient;
     const codec: DynamoTaskDocumentCodec<Payload, Result, Checkpoint> = {
-      decode: (item) => item.task as Task<Payload, Result, Checkpoint>,
-      encode: (task) => ({ task, taskId: String(task.taskId) }),
+      ...createDynamoTaskDocumentCodec(definition),
     };
     const runtime = createAwsWorkerRuntime({
       configuration,

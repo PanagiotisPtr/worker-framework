@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   createWorkerFrameworkConfiguration,
@@ -14,6 +14,7 @@ import {
   workerId,
   WorkerFramework,
   type Clock,
+  type ClaimInput,
   type BatchPublishOutcome,
   type BatchWorkQueue,
   type CompleteCommand,
@@ -150,11 +151,23 @@ class CleanupFailingRepository extends InMemoryTaskRepository<Payload, Result, C
   }
 }
 
+class PostClaimHookRepository extends InMemoryTaskRepository<Payload, Result, Checkpoint> {
+  public afterClaim: () => void = () => undefined;
+
+  public override async claim(input: ClaimInput) {
+    const result = await super.claim(input);
+    this.afterClaim();
+    return result;
+  }
+}
+
 const configuration = createWorkerFrameworkConfiguration({
+  clockSkewAllowanceMs: 0,
   dispatchLeaseDurationMs: 5,
   dispatchWatchdogTimeoutMs: 5,
   leaseDurationMs: 10,
   maxFailures: 2,
+  maxRecoveries: 2,
   maxRetryDelayMs: 100,
   queueUrl: "https://sqs.example.test/queue",
   retryBaseDelayMs: 10,
@@ -382,6 +395,64 @@ describe("WorkerFramework", () => {
     expect((await subject.repository.get(taskId("generated-task")))?.state).toBe("SUCCEEDED");
   });
 
+  it("aborts at the lease deadline and re-arms the deadline after a heartbeat", async () => {
+    vi.useFakeTimers();
+    try {
+      let context: Parameters<TaskDefinition<Payload, Result, Checkpoint>["handler"]>[0] | undefined;
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const subject = framework(async (nextContext) => {
+        context = nextContext;
+        await gate;
+        return { kind: "succeeded", result: { value: "done" } };
+      });
+      const created = await subject.service.createTask({ payload: { value: "work" } });
+      await subject.service.publishInitial(created);
+
+      const execution = subject.service.runMessage(message());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(context).toBeDefined();
+
+      subject.clock.current = timestamp(5);
+      await vi.advanceTimersByTimeAsync(5);
+      expect((await context!.heartbeat()).kind).toBe("applied");
+
+      subject.clock.current = timestamp(11);
+      await vi.advanceTimersByTimeAsync(6);
+      expect(context!.abortSignal.aborted).toBe(false);
+
+      subject.clock.current = timestamp(15);
+      await vi.advanceTimersByTimeAsync(4);
+      expect(context!.abortSignal.aborted).toBe(true);
+      release!();
+      await expect(execution).resolves.toEqual({ kind: "lease-lost" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts an already-expired claim with an aborted signal", async () => {
+    const repository = new PostClaimHookRepository();
+    let handlerSawAbort = false;
+    const subject = framework(
+      async (context) => {
+        handlerSawAbort = context.abortSignal.aborted;
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { repository },
+    );
+    repository.afterClaim = () => {
+      subject.clock.current = timestamp(configuration.leaseDurationMs);
+    };
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+    expect(handlerSawAbort).toBe(true);
+  });
+
   it("executes a claimed task without owning queue acknowledgement", async () => {
     const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
     const created = await subject.service.createTask({ payload: { value: "work" } });
@@ -453,6 +524,88 @@ describe("WorkerFramework", () => {
     expect(await staleWorker.service.runMessage(message())).toEqual({
       kind: "lease-lost",
     });
+  });
+
+  it("recycles FAILED work through the admin path and resumes its checkpoint", async () => {
+    let calls = 0;
+    const subject = framework(async (context) => {
+      calls += 1;
+      if (calls === 1) {
+        expect((await context.checkpoint({ step: 7 })).kind).toBe("applied");
+        return {
+          error: { code: "MANUAL_REVIEW", message: "operator must recycle" },
+          kind: "failed",
+        };
+      }
+      expect(context.task.checkpoint).toEqual({ step: 7 });
+      expect(context.task.failureCount).toBe(0);
+      expect(context.task.recoveryCount).toBe(0);
+      return { kind: "succeeded", result: { value: "resumed" } };
+    });
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "failed" });
+    await expect(subject.repository.get(created.taskId)).resolves.toMatchObject({
+      checkpoint: { step: 7 },
+      state: "FAILED",
+    });
+
+    await expect(subject.service.recycleFailedTask(created.taskId)).resolves.toMatchObject({
+      cleanupApplied: true,
+      kind: "recycled",
+      published: true,
+      task: { checkpoint: { step: 7 }, state: "PENDING" },
+    });
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "succeeded" });
+    await expect(subject.service.recycleFailedTask(created.taskId)).resolves.toEqual({
+      kind: "not-recycled",
+    });
+    expect(calls).toBe(2);
+    expect((subject.metrics as RecordingMetrics).events.map((event) => event.name)).toContain(
+      "TaskRecycled",
+    );
+  });
+
+  it("terminates exhausted crash recovery without running application code", async () => {
+    let handlerCalls = 0;
+    const expired = {
+      attempt: 3,
+      executionEpoch: executionEpoch(3),
+      failureCount: 0,
+      leaseExpiresAt: timestamp(0),
+      maxFailures: 2,
+      ownerId: workerId("old-worker"),
+      payload: { value: "work" },
+      recoveryCount: 2,
+      scheduleVersion: scheduleVersion(4),
+      scheduler: {
+        at: timestamp(0),
+        reason: "LEASE_EXPIRY" as const,
+        shard: schedulerShard(0),
+      },
+      state: "RUNNING" as const,
+      taskId: taskId("generated-task"),
+      taskType: taskType("email"),
+    };
+    const direct = framework(
+      async () => {
+        handlerCalls += 1;
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { repository: new InMemoryTaskRepository([expired]) },
+    );
+    await expect(direct.service.executeTask(expired.taskId)).resolves.toEqual({ kind: "failed" });
+
+    const polled = framework(
+      async () => {
+        handlerCalls += 1;
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { repository: new InMemoryTaskRepository([expired]) },
+    );
+    await expect(polled.service.runMessage(message())).resolves.toEqual({ kind: "failed" });
+    expect(polled.queue.deleted).toEqual(["receipt"]);
+    expect(handlerCalls).toBe(0);
   });
 
   it("rejects mismatched task types and duplicate IDs that no longer identify pending work", async () => {

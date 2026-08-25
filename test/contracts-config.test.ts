@@ -9,6 +9,7 @@ import {
   isTerminal,
   mathRandomSource,
   normalizeThrownError,
+  SCHEDULER_SHARD_HASH_VERSION,
   scheduleVersion,
   schedulerShardFor,
   systemClock,
@@ -23,10 +24,12 @@ import {
 } from "../src/index.js";
 
 const configurationInput = {
+  clockSkewAllowanceMs: 1_000,
   dispatchLeaseDurationMs: 5_000,
   dispatchWatchdogTimeoutMs: 10_000,
   leaseDurationMs: 60_000,
   maxFailures: 3,
+  maxRecoveries: 5,
   maxRetryDelayMs: 10_000,
   queueUrl: "https://sqs.example.test/queue",
   retryBaseDelayMs: 100,
@@ -37,10 +40,12 @@ const configurationInput = {
 };
 
 const productionEnvironment = {
+  WORKER_CLOCK_SKEW_ALLOWANCE_MS: "1000",
   WORKER_DISPATCH_LEASE_DURATION_MS: "5000",
   WORKER_DISPATCH_WATCHDOG_TIMEOUT_MS: "10000",
   WORKER_LEASE_DURATION_MS: "60000",
   WORKER_MAX_FAILURES: "3",
+  WORKER_MAX_RECOVERIES: "5",
   WORKER_MAX_RETRY_DELAY_MS: "10000",
   WORKER_QUEUE_URL: "https://sqs.example.test/queue",
   WORKER_RETRY_BASE_DELAY_MS: "100",
@@ -93,6 +98,18 @@ describe("contracts and configuration", () => {
     expect(() =>
       createWorkerFrameworkConfiguration({
         ...configurationInput,
+        clockSkewAllowanceMs: -1,
+      }),
+    ).toThrow("non-negative");
+    expect(() =>
+      createWorkerFrameworkConfiguration({
+        ...configurationInput,
+        leaseDurationMs: 2_000,
+      }),
+    ).toThrow("twice clockSkewAllowanceMs");
+    expect(() =>
+      createWorkerFrameworkConfiguration({
+        ...configurationInput,
         queueUrl: " ",
       }),
     ).toThrow(TypeError);
@@ -122,6 +139,12 @@ describe("contracts and configuration", () => {
         WORKER_MAX_FAILURES: "1.5",
       }),
     ).toThrow("WORKER_MAX_FAILURES");
+    expect(() =>
+      workerFrameworkConfigurationFromEnvironment({
+        ...productionEnvironment,
+        WORKER_CLOCK_SKEW_ALLOWANCE_MS: "-1",
+      }),
+    ).toThrow("WORKER_CLOCK_SKEW_ALLOWANCE_MS");
   });
 
   it("calculates bounded full-jitter retry delays and validates random sources", () => {
@@ -141,6 +164,7 @@ describe("contracts and configuration", () => {
   });
 
   it("uses stable non-negative scheduler shards", () => {
+    expect(SCHEDULER_SHARD_HASH_VERSION).toBe("code-point-fnv1a32-v1");
     const first = schedulerShardFor(taskId("stable"), 16);
     expect(first).toBe(schedulerShardFor(taskId("stable"), 16));
     expect(Number(first)).toBeGreaterThanOrEqual(0);

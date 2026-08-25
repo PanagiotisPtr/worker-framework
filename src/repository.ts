@@ -15,13 +15,24 @@ import type {
   Timestamp,
 } from "./contracts.js";
 
+/** The current notification is still needed for liveness and must be retried. */
+export class IndeterminateClaimError extends Error {
+  public constructor(taskId: TaskId) {
+    super(`Claim for ${taskId} cannot yet be acknowledged safely`);
+    this.name = "IndeterminateClaimError";
+  }
+}
+
 export interface CreateTaskResult<P, R, C> {
   readonly kind: "created" | "exists";
   readonly task: Task<P, R, C>;
 }
 
 export interface ClaimInput {
+  /** Latest deadline that is safe to treat as due after applying clock-skew padding. */
+  readonly eligibilityCutoff?: Timestamp;
   readonly leaseDurationMs: number;
+  readonly maxRecoveries: number;
   readonly now: Timestamp;
   readonly schedulerShard: import("./contracts.js").SchedulerShard;
   readonly taskId: TaskId;
@@ -34,17 +45,27 @@ export interface Claimed<P, C> {
   readonly task: ClaimedTask<P, C>;
 }
 
+export interface RecoveryLimitReached<P, C> {
+  readonly kind: "recovery-limit-reached";
+  readonly task: FailedTask<P, C>;
+}
+
 export interface NotClaimable<P, R, C> {
   readonly kind: "not-claimable";
   readonly reason: "lease-active" | "missing" | "retry-not-due" | "terminal";
   readonly task: Task<P, R, C> | undefined;
 }
 
-export type ClaimResult<P, R, C> = Claimed<P, C> | NotClaimable<P, R, C>;
+export type ClaimResult<P, R, C> =
+  | Claimed<P, C>
+  | NotClaimable<P, R, C>
+  | RecoveryLimitReached<P, C>;
 
 export interface FencedCommand {
   readonly epoch: ExecutionEpoch;
   readonly now: Timestamp;
+  /** Lease must remain valid beyond this skew-padded worker cutoff. */
+  readonly leaseValidityCutoff?: Timestamp;
   readonly taskId: TaskId;
   readonly workerId: import("./contracts.js").WorkerId;
 }
@@ -55,6 +76,7 @@ export interface CheckpointCommand<C> extends FencedCommand {
 
 export interface HeartbeatCommand extends FencedCommand {
   readonly leaseDurationMs: number;
+  readonly schedulerShard: SchedulerShard;
 }
 
 export interface CompleteCommand<R> extends FencedCommand {
@@ -65,10 +87,11 @@ export interface FailCommand extends FencedCommand {
   readonly error: TaskError;
   readonly retryDelayMs: number;
   readonly retryable: boolean;
+  readonly schedulerShard?: SchedulerShard;
 }
 
 export type FailResult<P, R, C> =
-  | { readonly kind: "failed"; readonly task: FailedTask<P> }
+  | { readonly kind: "failed"; readonly task: FailedTask<P, C> }
   | { readonly kind: "retry-scheduled"; readonly task: Task<P, R, C> }
   | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined };
 
@@ -83,10 +106,24 @@ export interface DueQuery {
   readonly shard: SchedulerShard;
 }
 
+export interface RecycleFailedCommand {
+  readonly dispatchWatchdogTimeoutMs: number;
+  readonly now: Timestamp;
+  readonly schedulerShard: SchedulerShard;
+  readonly taskId: TaskId;
+  readonly taskType: import("./contracts.js").TaskType;
+}
+
+export type RecycleFailedResult<P, R, C> =
+  | { readonly kind: "recycled"; readonly task: import("./contracts.js").PendingTask<P, C> }
+  | { readonly kind: "not-recycled" };
+
 export interface DispatchLease {
+  readonly expectedAt: Timestamp;
   readonly expectedEpoch: ExecutionEpoch;
   readonly expectedReason: SchedulerReason;
   readonly expectedState: TaskState;
+  readonly expectedShard: SchedulerShard;
   readonly expectedVersion: ScheduleVersion;
   readonly taskId: TaskId;
 }
@@ -94,6 +131,8 @@ export interface DispatchLease {
 export interface DispatchLeaseAcquireInput<P, R, C> {
   readonly candidate: SchedulerCandidate<P, R, C>;
   readonly dispatchLeaseDurationMs: number;
+  /** Latest deadline that is safe to treat as due after applying clock-skew padding. */
+  readonly eligibilityCutoff?: Timestamp;
   readonly now: Timestamp;
 }
 
@@ -121,7 +160,7 @@ export interface TaskRepository<P, R, C> {
     | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined }
   >;
   readonly create: (
-    task: import("./contracts.js").PendingTask<P>,
+    task: import("./contracts.js").PendingTask<P, C>,
   ) => Promise<CreateTaskResult<P, R, C>>;
   readonly fail: (input: FailCommand) => Promise<FailResult<P, R, C>>;
   readonly get: (taskId: TaskId) => Promise<Task<P, R, C> | undefined>;
@@ -129,4 +168,7 @@ export interface TaskRepository<P, R, C> {
     input: HeartbeatCommand,
   ) => Promise<HeartbeatResult<P, C, R>>;
   readonly listDue: (query: DueQuery) => AsyncIterable<SchedulerCandidate<P, R, C>>;
+  readonly recycleFailed: (
+    input: RecycleFailedCommand,
+  ) => Promise<RecycleFailedResult<P, R, C>>;
 }

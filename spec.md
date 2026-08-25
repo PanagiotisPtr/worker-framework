@@ -12,7 +12,9 @@ protocol guarantees:
 
 1. A task has at most one *current* owner epoch.
 2. A worker from an older epoch cannot make an authoritative DynamoDB update.
-3. Terminal state and result are immutable.
+3. `SUCCEEDED` state and result are immutable. `FAILED` is terminal to the
+   execution protocol and can leave that state only through the explicit,
+   administrative recycle operation in §8.
 4. A task made runnable by creation, retry, or lease expiry is eventually
    published to SQS, unless it has already changed state.
 5. A task is never made runnable before its retry deadline.
@@ -55,7 +57,7 @@ Task {
   ownerId?: string
   leaseExpiresAt?: timestamp
   nextAttemptAt?: timestamp              // only in RETRY_WAIT
-  checkpoint?: CheckpointPointer
+  checkpoint?: CheckpointPointer         // retained through failure/recycle
   result?: Result
   lastError?: Error
 
@@ -93,10 +95,16 @@ field.
 | `PENDING` | `executionEpoch`, counters | `DISPATCH_WATCHDOG`; no retry or lease fields |
 | `RUNNING` | `ownerId`, `leaseExpiresAt` | `LEASE_EXPIRY` |
 | `RETRY_WAIT` | `nextAttemptAt`; no owner or lease | `RETRY` |
-| `SUCCEEDED` / `FAILED` | no owner, lease, retry, or scheduler fields | forbidden |
+| `SUCCEEDED` | `result`; no owner, lease, retry, checkpoint, or scheduler fields | forbidden |
+| `FAILED` | `lastError`; optional checkpoint; no owner, lease, retry, or scheduler fields | forbidden |
 
-When present, `schedulerShard = hash(taskId) mod N`. Use a stable, versioned
-hash and a configured shard count; changing `N` requires a separate migration
+A recycled `PENDING` task and a `FAILED` task may retain `checkpoint` and
+`lastError`. A newly created `PENDING` task has neither. `SUCCEEDED` removes
+both because it can never be resumed.
+
+When present, `schedulerShard = hash(taskId) mod N`. The stock implementation
+identifies its stable algorithm as `code-point-fnv1a32-v1`. Use the configured
+shard count; changing either the algorithm or `N` requires a separate migration
 plan because it changes every query partition.
 
 ## 5. Creation and normal dispatch
@@ -166,7 +174,8 @@ one conditional claim. The condition is one of:
 ```text
 (state = PENDING)
 OR (state = RETRY_WAIT AND nextAttemptAt <= controlNow)
-OR (state = RUNNING AND leaseExpiresAt <= controlNow)
+OR (state = RUNNING AND leaseExpiresAt <= controlNow
+    AND recoveryCount < maxRecoveries)
 ```
 
 The successful claim atomically performs:
@@ -185,6 +194,12 @@ SET scheduleVersion = scheduleVersion + 1
 ADD recoveryCount :one                 // only for the expired-RUNNING branch
 ```
 
+If an expired `RUNNING` task already has
+`recoveryCount >= maxRecoveries`, the notification instead conditionally
+transitions it to `FAILED`, stores `RECOVERY_LIMIT_REACHED`, preserves its
+checkpoint, removes lease/retry/scheduler fields, increments
+`scheduleVersion`, and is then acknowledged without invoking application code.
+
 Delete the SQS receipt only after either a successful claim or a definitive
 failed claim. A failed claim never changes counters. A worker may delete a
 failed-claim message only after observing one of the following authoritative
@@ -194,6 +209,13 @@ conditions:
 - `RUNNING` with an unexpired lease;
 - `RETRY_WAIT` before `nextAttemptAt` (its retry descriptor must still exist);
 - an equivalent later state that is not claimable.
+
+For the stock adapter, an apparently active `RUNNING` task must also retain its
+`LEASE_EXPIRY` descriptor before the current notification is acknowledged. If
+a bounded-skew observer sees a descriptorless `RUNNING` or `RETRY_WAIT` task
+before its local safe cutoff, the claim is indeterminate and the notification
+must be retried. It may be the only durable wake-up after accepted dispatch
+cleanup.
 
 SQS visibility timeouts are not leases. A worker deletes the receipt just
 after the DynamoDB claim and before long-running execution.
@@ -241,7 +263,9 @@ REMOVE schedulerReason, schedulerAt, schedulerShard
 SET scheduleVersion = scheduleVersion + 1
 ```
 
-No transition out of `SUCCEEDED` or `FAILED` is permitted.
+No worker, scheduler, or dispatcher transition may leave `SUCCEEDED` or
+`FAILED`. The separate administrative recycle below is the only `FAILED`
+exception.
 
 ## 8. Failure and retry
 
@@ -271,7 +295,36 @@ count, and `recoveryCount` must never be conflated. Apply an independent
 infinite crash recovery.
 
 A non-retryable failure conditionally changes `RUNNING` to `FAILED` using the
-epoch/owner condition and removes all lease/retry/scheduler fields.
+epoch/owner condition and removes all lease/retry/scheduler fields. Every
+transition to `FAILED`, including recovery exhaustion, retains the last valid
+checkpoint so an administrator can resume it later.
+
+### Administrative recycling of failed work
+
+Recycling is a control-plane action, never an automatic worker transition. It
+uses one conditional `UpdateItem` guarded by `state = FAILED` and the expected
+`taskType`:
+
+```text
+state = PENDING
+failureCount = 0
+recoveryCount = 0
+schedulerReason = DISPATCH_WATCHDOG
+schedulerAt = controlNow + dispatchWatchdogTimeout
+schedulerShard = hash(taskId) mod N
+scheduleVersion = scheduleVersion + 1
+REMOVE ownerId, leaseExpiresAt, nextAttemptAt, result
+PRESERVE checkpoint, lastError, attempt, executionEpoch, maxFailures
+```
+
+Only one concurrent recycler can win because the first update changes the
+state to `PENDING`. The next worker claim increments `executionEpoch`, so a
+worker from the failed lifecycle remains fenced. After the update, the admin
+path publishes with the normal accepted-send/exact-cleanup protocol. If the
+process or SQS call fails, the newly installed watchdog remains for the
+reconciler. Resetting both budgets gives the recycled lifecycle a fresh
+application-failure and crash-recovery allowance while preserving cumulative
+`attempt` and epoch history.
 
 ## 9. Reconciler and dispatch lease
 
@@ -379,11 +432,18 @@ at-least-once execution.
 - IAM must prevent workers from issuing unfenced task updates. Prefer a small
   framework-owned data-access layer rather than exposing arbitrary update
   expressions to task code.
+- Grant the recycle operation only to a separate administrative role. The
+  stock task-specific AWS runtime assumes a dedicated task table/GSI/stream per
+  task type; a shared heterogeneous table requires a registry codec and query
+  routing that can safely decode every projected item.
 
 ## 12. Clock and expiry policy
 
-The reference protocol uses a control-plane time source. If only host clocks
-are available, document a maximum absolute skew `epsilon`, increase every
+The reference protocol uses a control-plane time source. The stock production
+configuration uses host clocks with a required maximum absolute skew
+`clockSkewAllowanceMs = epsilon`: it treats work as eligible at
+`localNow - epsilon`, rejects worker writes at `localNow + epsilon`, and aborts
+the handler by `leaseExpiresAt - epsilon`. Increase every
 lease by at least `2 * epsilon + networkBudget`, and have reconcilers claim
 only after `leaseExpiresAt + epsilon <= localNow`. Workers must stop attempting
 heartbeats/effects by `leaseExpiresAt - epsilon`. Epoch fencing remains the
@@ -425,3 +485,6 @@ assumptions explicit and model-checks finite protocol instances.
 - Do not use `schedulerAt` as the retry eligibility timestamp.
 - Do not rely on exactly-once SQS delivery, one stream delivery, one
   reconciler, or fresh GSI reads.
+- Do not change `FAILED` back to runnable state with an ad-hoc write; use the
+  conditional recycle operation so the checkpoint and scheduler generation
+  remain safe.

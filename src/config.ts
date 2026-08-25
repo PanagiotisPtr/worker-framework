@@ -20,11 +20,16 @@ export interface IdGenerator {
   readonly nextTaskId: () => TaskId;
 }
 
+/** Persisted scheduler-shard algorithm identifier; changing it requires migration. */
+export const SCHEDULER_SHARD_HASH_VERSION = "code-point-fnv1a32-v1";
+
 export interface WorkerFrameworkConfiguration {
+  readonly clockSkewAllowanceMs: number;
   readonly dispatchLeaseDurationMs: number;
   readonly dispatchWatchdogTimeoutMs: number;
   readonly leaseDurationMs: number;
   readonly maxFailures: number;
+  readonly maxRecoveries: number;
   readonly maxRetryDelayMs: number;
   readonly queueUrl: string;
   readonly retryBaseDelayMs: number;
@@ -35,10 +40,12 @@ export interface WorkerFrameworkConfiguration {
 }
 
 export interface WorkerFrameworkConfigurationInput {
+  readonly clockSkewAllowanceMs: number;
   readonly dispatchLeaseDurationMs: number;
   readonly dispatchWatchdogTimeoutMs: number;
   readonly leaseDurationMs: number;
   readonly maxFailures: number;
+  readonly maxRecoveries: number;
   readonly maxRetryDelayMs: number;
   readonly queueUrl: string;
   readonly retryBaseDelayMs: number;
@@ -53,6 +60,14 @@ export type Environment = Readonly<Record<string, string | undefined>>;
 function requirePositiveInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${name} must be a positive safe integer`);
+  }
+
+  return value;
+}
+
+function requireNonNegativeInteger(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${name} must be a safe non-negative integer`);
   }
 
   return value;
@@ -96,17 +111,34 @@ function positiveIntegerFromEnvironment(environment: Environment, name: string):
   return requirePositiveInteger(Number(raw), name);
 }
 
+function nonNegativeIntegerFromEnvironment(environment: Environment, name: string): number {
+  const raw = requireEnvironmentValue(environment, name);
+  if (!/^\d+$/.test(raw)) {
+    throw new TypeError(`${name} must be a safe non-negative integer`);
+  }
+  return requireNonNegativeInteger(Number(raw), name);
+}
+
 export function createWorkerFrameworkConfiguration(
   input: WorkerFrameworkConfigurationInput,
 ): WorkerFrameworkConfiguration {
+  const clockSkewAllowanceMs = requireNonNegativeInteger(
+    input.clockSkewAllowanceMs,
+    "clockSkewAllowanceMs",
+  );
+  const leaseDurationMs = requirePositiveInteger(input.leaseDurationMs, "leaseDurationMs");
   const retryBaseDelayMs = requirePositiveInteger(input.retryBaseDelayMs, "retryBaseDelayMs");
   const maxRetryDelayMs = requirePositiveInteger(input.maxRetryDelayMs, "maxRetryDelayMs");
 
   if (maxRetryDelayMs < retryBaseDelayMs) {
     throw new RangeError("maxRetryDelayMs must be greater than or equal to retryBaseDelayMs");
   }
+  if (leaseDurationMs <= 2 * clockSkewAllowanceMs) {
+    throw new RangeError("leaseDurationMs must be greater than twice clockSkewAllowanceMs");
+  }
 
   return {
+    clockSkewAllowanceMs,
     dispatchLeaseDurationMs: requirePositiveInteger(
       input.dispatchLeaseDurationMs,
       "dispatchLeaseDurationMs",
@@ -115,8 +147,9 @@ export function createWorkerFrameworkConfiguration(
       input.dispatchWatchdogTimeoutMs,
       "dispatchWatchdogTimeoutMs",
     ),
-    leaseDurationMs: requirePositiveInteger(input.leaseDurationMs, "leaseDurationMs"),
+    leaseDurationMs,
     maxFailures: requirePositiveInteger(input.maxFailures, "maxFailures"),
+    maxRecoveries: requirePositiveInteger(input.maxRecoveries, "maxRecoveries"),
     maxRetryDelayMs,
     queueUrl: requireQueueUrl(input.queueUrl),
     retryBaseDelayMs,
@@ -139,6 +172,10 @@ export function workerFrameworkConfigurationFromEnvironment(
   environment: Environment = process.env,
 ): WorkerFrameworkConfiguration {
   return createWorkerFrameworkConfiguration({
+    clockSkewAllowanceMs: nonNegativeIntegerFromEnvironment(
+      environment,
+      "WORKER_CLOCK_SKEW_ALLOWANCE_MS",
+    ),
     dispatchLeaseDurationMs: positiveIntegerFromEnvironment(
       environment,
       "WORKER_DISPATCH_LEASE_DURATION_MS",
@@ -149,6 +186,7 @@ export function workerFrameworkConfigurationFromEnvironment(
     ),
     leaseDurationMs: positiveIntegerFromEnvironment(environment, "WORKER_LEASE_DURATION_MS"),
     maxFailures: positiveIntegerFromEnvironment(environment, "WORKER_MAX_FAILURES"),
+    maxRecoveries: positiveIntegerFromEnvironment(environment, "WORKER_MAX_RECOVERIES"),
     maxRetryDelayMs: positiveIntegerFromEnvironment(
       environment,
       "WORKER_MAX_RETRY_DELAY_MS",

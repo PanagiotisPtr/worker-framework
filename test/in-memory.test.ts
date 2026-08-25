@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   executionEpoch,
+  IndeterminateClaimError,
   InMemoryTaskRepository,
   scheduleVersion,
   schedulerShard,
@@ -10,6 +11,7 @@ import {
   timestamp,
   workerId,
   type PendingTask,
+  type RunningTask,
   type Task,
 } from "../src/index.js";
 
@@ -37,11 +39,19 @@ const task = (id = "task-1", at = 10): PendingTask<Payload> => ({
 
 const claim = {
   leaseDurationMs: 100,
+  maxRecoveries: 2,
   now: timestamp(10),
   schedulerShard: schedulerShard(0),
   taskId: taskId("task-1"),
   workerId: workerId("worker-1"),
 };
+
+function runningTaskWithoutScheduler(
+  value: RunningTask<Payload, Checkpoint>,
+): RunningTask<Payload, Checkpoint> {
+  const { scheduler: _scheduler, ...rest } = value;
+  return rest;
+}
 
 describe("InMemoryTaskRepository", () => {
   it("creates idempotently and claims a fresh task even after dispatch cleanup", async () => {
@@ -51,9 +61,11 @@ describe("InMemoryTaskRepository", () => {
     expect((await repository.create(task())).kind).toBe("exists");
 
     const cleanup = await repository.clearSchedulerDescriptor({
+      expectedAt: timestamp(10),
       expectedEpoch: executionEpoch(0),
       expectedReason: "DISPATCH_WATCHDOG",
       expectedState: "PENDING",
+      expectedShard: schedulerShard(0),
       expectedVersion: scheduleVersion(1),
       taskId: taskId("task-1"),
     });
@@ -117,6 +129,112 @@ describe("InMemoryTaskRepository", () => {
     });
   });
 
+  it("does not acknowledge descriptorless work until the local cutoff is due", async () => {
+    const source = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
+    const claimed = await source.claim(claim);
+    if (claimed.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+
+    const activeWithoutDescriptor = runningTaskWithoutScheduler(claimed.task);
+    await expect(
+      new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+        activeWithoutDescriptor,
+      ]).claim({ ...claim, now: timestamp(11) }),
+    ).rejects.toBeInstanceOf(IndeterminateClaimError);
+
+    const retry = await source.fail({
+      epoch: claimed.task.executionEpoch,
+      error: { code: "RETRY", message: "retry" },
+      now: timestamp(11),
+      retryDelayMs: 20,
+      retryable: true,
+      schedulerShard: schedulerShard(0),
+      taskId: claimed.task.taskId,
+      workerId: claimed.task.ownerId,
+    });
+    if (retry.kind !== "retry-scheduled" || retry.task.state !== "RETRY_WAIT") {
+      throw new Error("test setup failed");
+    }
+    const { scheduler: _scheduler, ...retryWithoutDescriptor } = retry.task;
+    const descriptorless = new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+      retryWithoutDescriptor,
+    ]);
+    await expect(
+      descriptorless.claim({ ...claim, now: timestamp(12) }),
+    ).rejects.toBeInstanceOf(IndeterminateClaimError);
+    await expect(
+      descriptorless.claim({ ...claim, now: timestamp(31) }),
+    ).resolves.toMatchObject({ kind: "claimed", source: "retry" });
+  });
+
+  it("recycles only FAILED tasks while preserving their checkpoint", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
+    const claimed = await repository.claim(claim);
+    if (claimed.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+    await repository.checkpoint({
+      checkpoint: { cursor: 7 },
+      epoch: claimed.task.executionEpoch,
+      now: timestamp(11),
+      taskId: claimed.task.taskId,
+      workerId: claimed.task.ownerId,
+    });
+    await repository.fail({
+      epoch: claimed.task.executionEpoch,
+      error: { code: "FAILED", message: "operator can retry" },
+      now: timestamp(11),
+      retryDelayMs: 0,
+      retryable: false,
+      taskId: claimed.task.taskId,
+      workerId: claimed.task.ownerId,
+    });
+
+    const command = {
+      dispatchWatchdogTimeoutMs: 10,
+      now: timestamp(20),
+      schedulerShard: schedulerShard(0),
+      taskId: claimed.task.taskId,
+      taskType: taskType("email"),
+    };
+    await expect(repository.recycleFailed(command)).resolves.toMatchObject({
+      kind: "recycled",
+      task: {
+        checkpoint: { cursor: 7 },
+        failureCount: 0,
+        lastError: { code: "FAILED" },
+        recoveryCount: 0,
+        scheduler: { at: timestamp(30), reason: "DISPATCH_WATCHDOG" },
+        state: "PENDING",
+      },
+    });
+    await expect(repository.recycleFailed(command)).resolves.toEqual({ kind: "not-recycled" });
+    await expect(
+      repository.recycleFailed({ ...command, taskId: taskId("missing") }),
+    ).resolves.toEqual({ kind: "not-recycled" });
+
+    const { scheduler: _scheduler, ...failedBase } = task("without-checkpoint");
+    const withoutCheckpoint = new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+      {
+        ...failedBase,
+        lastError: { code: "FAILED", message: "no checkpoint" },
+        state: "FAILED",
+      },
+    ]);
+    await expect(
+      withoutCheckpoint.recycleFailed({
+        ...command,
+        taskId: taskId("without-checkpoint"),
+      }),
+    ).resolves.toMatchObject({ kind: "recycled", task: { state: "PENDING" } });
+
+    await expect(repository.claim({ ...claim, now: timestamp(30) })).resolves.toMatchObject({
+      kind: "claimed",
+      task: { checkpoint: { cursor: 7 }, failureCount: 0, recoveryCount: 0 },
+    });
+  });
+
   it("fences heartbeat, checkpoints, completion, and failure after expiry", async () => {
     const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
     const claimed = await repository.claim(claim);
@@ -138,6 +256,7 @@ describe("InMemoryTaskRepository", () => {
         epoch: claimed.task.executionEpoch,
         leaseDurationMs: 100,
         now: timestamp(20),
+        schedulerShard: schedulerShard(0),
         taskId: claimed.task.taskId,
         workerId: claimed.task.ownerId,
       }),
@@ -211,6 +330,83 @@ describe("InMemoryTaskRepository", () => {
         workerId: recovered.task.ownerId,
       }),
     ).resolves.toMatchObject({ kind: "retry-scheduled", task: { checkpoint: { cursor: 8 } } });
+  });
+
+  it("enforces recovery bounds and requires a shard when reinstalling a missing descriptor", async () => {
+    await expect(
+      new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]).claim({
+        ...claim,
+        maxRecoveries: 0,
+      }),
+    ).rejects.toThrow("maxRecoveries");
+
+    const bounded = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
+    const first = await bounded.claim({ ...claim, maxRecoveries: 1 });
+    if (first.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+    const recovered = await bounded.claim({
+      ...claim,
+      maxRecoveries: 1,
+      now: timestamp(110),
+      workerId: workerId("worker-2"),
+    });
+    if (recovered.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+    await bounded.checkpoint({
+      checkpoint: { cursor: 9 },
+      epoch: recovered.task.executionEpoch,
+      now: timestamp(111),
+      taskId: recovered.task.taskId,
+      workerId: recovered.task.ownerId,
+    });
+    await expect(
+      bounded.claim({
+        ...claim,
+        maxRecoveries: 1,
+        now: timestamp(210),
+        workerId: workerId("worker-3"),
+      }),
+    ).resolves.toMatchObject({
+      kind: "recovery-limit-reached",
+      task: {
+        checkpoint: { cursor: 9 },
+        lastError: { code: "RECOVERY_LIMIT_REACHED" },
+      },
+    });
+
+    const withoutDescriptor = { ...runningTaskWithoutScheduler(recovered.task) };
+    const descriptorless = new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+      withoutDescriptor,
+    ]);
+    await expect(
+      descriptorless.heartbeat({
+        epoch: withoutDescriptor.executionEpoch,
+        leaseDurationMs: 10,
+        now: timestamp(111),
+        schedulerShard: schedulerShard(0),
+        taskId: withoutDescriptor.taskId,
+        workerId: withoutDescriptor.ownerId,
+      }),
+    ).resolves.toMatchObject({
+      kind: "applied",
+      task: { scheduler: { reason: "LEASE_EXPIRY", shard: schedulerShard(0) } },
+    });
+    const missingRetryShard = new InMemoryTaskRepository<Payload, Result, Checkpoint>([
+      withoutDescriptor,
+    ]);
+    await expect(
+      missingRetryShard.fail({
+        epoch: withoutDescriptor.executionEpoch,
+        error: { code: "RETRY", message: "retry" },
+        now: timestamp(111),
+        retryDelayMs: 1,
+        retryable: true,
+        taskId: withoutDescriptor.taskId,
+        workerId: withoutDescriptor.ownerId,
+      }),
+    ).rejects.toThrow("scheduler shard");
   });
 
   it("schedules retry or terminal failure according to maxFailures", async () => {
@@ -332,6 +528,7 @@ describe("InMemoryTaskRepository", () => {
         epoch: executionEpoch(999),
         leaseDurationMs: 1,
         now: timestamp(11),
+        schedulerShard: schedulerShard(0),
         taskId: firstClaim.task.taskId,
         workerId: firstClaim.task.ownerId,
       }),

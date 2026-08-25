@@ -61,6 +61,9 @@ const codec: DynamoTaskDocumentCodec<Payload, Result, Checkpoint> = {
     return item.task as Task<Payload, Result, Checkpoint>;
   },
   encode: (task) => ({ task }),
+  encodeCheckpoint: (checkpoint) => checkpoint,
+  encodeResult: (result) => result,
+  encodeTaskError: (error) => error,
 };
 
 function insert(sequence: string, task: Task<Payload, Result, Checkpoint>) {
@@ -71,12 +74,14 @@ function insert(sequence: string, task: Task<Payload, Result, Checkpoint>) {
 }
 
 function dispatcher(
-  dispatch: InitialTaskDispatcher<Payload>["dispatch"],
-): InitialTaskDispatcher<Payload> {
+  dispatch: InitialTaskDispatcher<Payload, Checkpoint>["dispatch"],
+): InitialTaskDispatcher<Payload, Checkpoint> {
   return { dispatch };
 }
 
-function published(tasks: readonly PendingTask<Payload>[]): readonly InitialBatchPublishResult[] {
+function published(
+  tasks: readonly PendingTask<Payload, Checkpoint>[],
+): readonly InitialBatchPublishResult[] {
   return tasks.map((task) => ({ cleanupApplied: true, published: true, taskId: task.taskId }));
 }
 
@@ -104,10 +109,12 @@ describe("Lambda DynamoDB Streams dispatcher", () => {
     const runtime = createWorkerRuntime({
       clock: { now: () => timestamp(0) },
       configuration: createWorkerFrameworkConfiguration({
+        clockSkewAllowanceMs: 0,
         dispatchLeaseDurationMs: 5,
         dispatchWatchdogTimeoutMs: 5,
         leaseDurationMs: 10,
         maxFailures: 2,
+        maxRecoveries: 2,
         maxRetryDelayMs: 100,
         queueUrl: "https://sqs.example.test/queue",
         retryBaseDelayMs: 10,

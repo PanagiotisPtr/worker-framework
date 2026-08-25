@@ -4,6 +4,8 @@ import {
   normalizeThrownError,
   scheduleVersion,
   schedulerShard,
+  timestamp,
+  timestampValue,
   type ClaimedTask,
   type ExecutionContext,
   type PendingTask,
@@ -39,6 +41,7 @@ export type FrameworkMetricName =
   | "LeaseLost"
   | "TaskCreated"
   | "TaskFailed"
+  | "TaskRecycled"
   | "TaskRetryScheduled"
   | "TaskSucceeded";
 
@@ -69,10 +72,17 @@ export interface InitialBatchPublishResult extends InitialPublishResult {
   readonly taskId: TaskId;
 }
 
-export interface EnqueueTaskResult<P> extends InitialPublishResult {
+export interface EnqueueTaskResult<P, C = never> extends InitialPublishResult {
   readonly created: boolean;
-  readonly task: PendingTask<P>;
+  readonly task: PendingTask<P, C>;
 }
+
+export type RecycleFailedTaskResult<P, C> =
+  | { readonly kind: "not-recycled" }
+  | (InitialPublishResult & {
+      readonly kind: "recycled";
+      readonly task: PendingTask<P, C>;
+    });
 
 export interface ReconcileReport {
   readonly acquired: number;
@@ -99,16 +109,18 @@ export type WorkerRunResult =
   | { readonly kind: "failed" };
 
 function cleanupFor<P>(
-  task: PendingTask<P>,
+  task: PendingTask<P, unknown>,
 ): DispatchLease {
   if (task.scheduler === undefined || task.scheduler.reason !== "DISPATCH_WATCHDOG") {
     throw new TypeError("Initial publish requires a pending task watchdog descriptor");
   }
 
   return {
+    expectedAt: task.scheduler.at,
     expectedEpoch: task.executionEpoch,
     expectedReason: task.scheduler.reason,
     expectedState: task.state,
+    expectedShard: task.scheduler.shard,
     expectedVersion: task.scheduleVersion,
     taskId: task.taskId,
   };
@@ -129,7 +141,7 @@ export class WorkerFramework<P, R, C> {
     this.dimensions = { TaskType: String(dependencies.configuration.taskType) };
   }
 
-  public async createTask(request: CreateTaskRequest<P>): Promise<PendingTask<P>> {
+  public async createTask(request: CreateTaskRequest<P>): Promise<PendingTask<P, C>> {
     return (await this.createOrGetTask(request)).task;
   }
 
@@ -138,7 +150,7 @@ export class WorkerFramework<P, R, C> {
    * task that was already published has no scheduler descriptor and is left
    * alone; a duplicate with its watchdog still present is safely republished.
    */
-  public async enqueueTask(request: CreateTaskRequest<P>): Promise<EnqueueTaskResult<P>> {
+  public async enqueueTask(request: CreateTaskRequest<P>): Promise<EnqueueTaskResult<P, C>> {
     const created = await this.createOrGetTask(request);
     if (created.task.scheduler === undefined) {
       return {
@@ -162,15 +174,19 @@ export class WorkerFramework<P, R, C> {
       await this.emit("ConditionalClaimRejected", { Reason: claim.reason });
       return { kind: "claim-not-available", reason: claim.reason };
     }
+    if (claim.kind === "recovery-limit-reached") {
+      await this.emit("TaskFailed");
+      return { kind: "failed" };
+    }
     return this.executeClaim(claim.task);
   }
 
   private async createOrGetTask(
     request: CreateTaskRequest<P>,
-  ): Promise<{ readonly created: boolean; readonly task: PendingTask<P> }> {
+  ): Promise<{ readonly created: boolean; readonly task: PendingTask<P, C> }> {
     const now = this.dependencies.clock.now();
     const taskId = request.taskId ?? this.dependencies.idGenerator.nextTaskId();
-    const task: PendingTask<P> = {
+    const task: PendingTask<P, C> = {
       attempt: 0,
       executionEpoch: executionEpoch(0),
       failureCount: 0,
@@ -206,7 +222,7 @@ export class WorkerFramework<P, R, C> {
     return { created: result.kind === "created", task: result.task };
   }
 
-  public async publishInitial(task: PendingTask<P>): Promise<InitialPublishResult> {
+  public async publishInitial(task: PendingTask<P, C>): Promise<InitialPublishResult> {
     const cleanup = cleanupFor(task);
 
     try {
@@ -226,7 +242,7 @@ export class WorkerFramework<P, R, C> {
    * deliberately remains as a fenced recovery mechanism.
    */
   public async publishInitialBatch(
-    tasks: readonly PendingTask<P>[],
+    tasks: readonly PendingTask<P, C>[],
   ): Promise<readonly InitialBatchPublishResult[]> {
     if (tasks.length === 0) {
       return [];
@@ -288,6 +304,36 @@ export class WorkerFramework<P, R, C> {
     return { cleanupApplied, published: true };
   }
 
+  /**
+   * Explicit administrative lifecycle action. It atomically resets only a
+   * FAILED task, preserves its checkpoint, installs a new watchdog generation,
+   * and then uses the normal safe publication/cleanup path.
+   */
+  public async recycleFailedTask(taskId: TaskId): Promise<RecycleFailedTaskResult<P, C>> {
+    const now = this.dependencies.clock.now();
+    const recycled = await this.dependencies.repository.recycleFailed({
+      dispatchWatchdogTimeoutMs:
+        this.dependencies.configuration.dispatchWatchdogTimeoutMs,
+      now,
+      schedulerShard: schedulerShardFor(
+        taskId,
+        this.dependencies.configuration.schedulerShardCount,
+      ),
+      taskId,
+      taskType: this.dependencies.configuration.taskType,
+    });
+    if (recycled.kind === "not-recycled") {
+      return recycled;
+    }
+
+    await this.emit("TaskRecycled");
+    return {
+      ...(await this.publishInitial(recycled.task)),
+      kind: "recycled",
+      task: recycled.task,
+    };
+  }
+
   public async reconcileOnce(limitPerShard = 100): Promise<ReconcileReport> {
     if (!Number.isSafeInteger(limitPerShard) || limitPerShard <= 0) {
       throw new TypeError("limitPerShard must be a positive safe integer");
@@ -301,14 +347,15 @@ export class WorkerFramework<P, R, C> {
       published: 0,
     };
     const now = this.dependencies.clock.now();
+    const dueCutoff = this.eligibilityCutoff(now);
 
     for (let shard = 0; shard < this.dependencies.configuration.schedulerShardCount; shard += 1) {
       for await (const candidate of this.dependencies.repository.listDue({
         limit: limitPerShard,
-        now,
+        now: dueCutoff,
         shard: schedulerShard(shard),
       })) {
-        await this.reconcileCandidate(candidate, now, report);
+        await this.reconcileCandidate(candidate, now, dueCutoff, report);
       }
     }
 
@@ -324,6 +371,12 @@ export class WorkerFramework<P, R, C> {
       return { kind: "claim-not-available", reason: claim.reason };
     }
 
+    if (claim.kind === "recovery-limit-reached") {
+      await this.deleteMessage(message);
+      await this.emit("TaskFailed");
+      return { kind: "failed" };
+    }
+
     try {
       await this.dependencies.workQueue.delete(message.receipt);
     } catch {
@@ -336,7 +389,9 @@ export class WorkerFramework<P, R, C> {
   private async claimTask(taskId: TaskId): Promise<ClaimResult<P, R, C>> {
     const now = this.dependencies.clock.now();
     return this.dependencies.repository.claim({
+      eligibilityCutoff: this.eligibilityCutoff(now),
       leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
+      maxRecoveries: this.dependencies.configuration.maxRecoveries,
       now,
       schedulerShard: schedulerShardFor(
         taskId,
@@ -369,19 +424,28 @@ export class WorkerFramework<P, R, C> {
 
   private async executeClaim(task: ClaimedTask<P, C>): Promise<WorkerRunResult> {
     const abortController = new AbortController();
+    let cancelLeaseDeadline = this.armLeaseDeadline(abortController, task.leaseExpiresAt);
     const context: ExecutionContext<P, C, R> = {
       abortSignal: abortController.signal,
       checkpoint: async (checkpoint) => {
+        const now = this.dependencies.clock.now();
         const result = await this.dependencies.repository.checkpoint({
           checkpoint,
           epoch: task.executionEpoch,
-          now: this.dependencies.clock.now(),
+          leaseValidityCutoff: this.leaseValidityCutoff(now),
+          now,
           taskId: task.taskId,
           workerId: task.ownerId,
         });
         if (result.kind === "rejected") {
           abortController.abort();
           await this.emit("LeaseLost");
+        } else {
+          cancelLeaseDeadline();
+          cancelLeaseDeadline = this.armLeaseDeadline(
+            abortController,
+            result.task.leaseExpiresAt,
+          );
         }
         return result;
       },
@@ -391,16 +455,28 @@ export class WorkerFramework<P, R, C> {
         taskId: task.taskId,
       },
       heartbeat: async () => {
+        const now = this.dependencies.clock.now();
         const result = await this.dependencies.repository.heartbeat({
           epoch: task.executionEpoch,
           leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
-          now: this.dependencies.clock.now(),
+          leaseValidityCutoff: this.leaseValidityCutoff(now),
+          now,
+          schedulerShard: schedulerShardFor(
+            task.taskId,
+            this.dependencies.configuration.schedulerShardCount,
+          ),
           taskId: task.taskId,
           workerId: task.ownerId,
         });
         if (result.kind === "rejected") {
           abortController.abort();
           await this.emit("LeaseLost");
+        } else {
+          cancelLeaseDeadline();
+          cancelLeaseDeadline = this.armLeaseDeadline(
+            abortController,
+            result.task.leaseExpiresAt,
+          );
         }
         return result;
       },
@@ -412,6 +488,8 @@ export class WorkerFramework<P, R, C> {
       outcome = await this.dependencies.taskDefinition.handler(context);
     } catch (error) {
       outcome = { error: normalizeThrownError(error), kind: "retry" };
+    } finally {
+      cancelLeaseDeadline();
     }
 
     if (abortController.signal.aborted) {
@@ -426,7 +504,7 @@ export class WorkerFramework<P, R, C> {
   ): Promise<WorkerRunResult> {
     const command = {
       epoch: task.executionEpoch,
-      now: this.dependencies.clock.now(),
+      ...this.fencedTimes(),
       taskId: task.taskId,
       workerId: task.ownerId,
     };
@@ -450,6 +528,7 @@ export class WorkerFramework<P, R, C> {
           error: outcome.error,
           retryDelayMs: 0,
           retryable: false,
+          schedulerShard: task.scheduler.shard,
         });
         if (result.kind === "rejected") {
           await this.emit("LeaseLost");
@@ -469,6 +548,7 @@ export class WorkerFramework<P, R, C> {
           error: outcome.error,
           retryDelayMs: delay,
           retryable: true,
+          schedulerShard: task.scheduler.shard,
         });
         if (result.kind === "rejected") {
           await this.emit("LeaseLost");
@@ -487,11 +567,13 @@ export class WorkerFramework<P, R, C> {
   private async reconcileCandidate(
     candidate: SchedulerCandidate<P, R, C>,
     now: Timestamp,
+    dueCutoff: Timestamp,
     report: MutableReconcileReport,
   ): Promise<void> {
     const acquired = await this.dependencies.repository.acquireDispatchLease({
       candidate,
       dispatchLeaseDurationMs: this.dependencies.configuration.dispatchLeaseDurationMs,
+      eligibilityCutoff: dueCutoff,
       now,
     });
     if (acquired.kind === "not-acquired") {
@@ -516,5 +598,48 @@ export class WorkerFramework<P, R, C> {
       report.cleanupApplied += 1;
     }
     await this.emit("DispatchPublished");
+  }
+
+  private eligibilityCutoff(now: Timestamp): Timestamp {
+    return timestamp(
+      Math.max(
+        0,
+        timestampValue(now) - this.dependencies.configuration.clockSkewAllowanceMs,
+      ),
+    );
+  }
+
+  private leaseValidityCutoff(now: Timestamp): Timestamp {
+    return addMilliseconds(now, this.dependencies.configuration.clockSkewAllowanceMs);
+  }
+
+  private fencedTimes(): {
+    readonly leaseValidityCutoff: Timestamp;
+    readonly now: Timestamp;
+  } {
+    const now = this.dependencies.clock.now();
+    return { leaseValidityCutoff: this.leaseValidityCutoff(now), now };
+  }
+
+  private armLeaseDeadline(
+    abortController: AbortController,
+    leaseExpiresAt: Timestamp,
+  ): () => void {
+    const delay =
+      timestampValue(leaseExpiresAt) -
+      this.dependencies.configuration.clockSkewAllowanceMs -
+      timestampValue(this.dependencies.clock.now());
+    if (delay <= 0) {
+      abortController.abort();
+      void this.emit("LeaseLost");
+      return () => undefined;
+    }
+
+    const timer = setTimeout(() => {
+      abortController.abort();
+      void this.emit("LeaseLost");
+    }, delay);
+    timer.unref();
+    return () => clearTimeout(timer);
   }
 }

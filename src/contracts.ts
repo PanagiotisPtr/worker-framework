@@ -109,13 +109,18 @@ export interface BaseTask<P> {
   readonly taskType: TaskType;
 }
 
-export interface PendingTask<P> extends BaseTask<P> {
+export interface PendingTask<P, C = never> extends BaseTask<P> {
+  /** Present only when an administrator recycled a failed task. */
+  readonly checkpoint?: C;
+  /** Retained across administrative recycling for diagnostics. */
+  readonly lastError?: TaskError;
   readonly scheduler?: SchedulerDescriptor;
   readonly state: "PENDING";
 }
 
 export interface RunningTask<P, C> extends BaseTask<P> {
   readonly checkpoint?: C;
+  readonly lastError?: TaskError;
   readonly leaseExpiresAt: Timestamp;
   readonly ownerId: WorkerId;
   readonly scheduler?: SchedulerDescriptor;
@@ -124,6 +129,7 @@ export interface RunningTask<P, C> extends BaseTask<P> {
 
 export interface RetryWaitingTask<P, C> extends BaseTask<P> {
   readonly checkpoint?: C;
+  readonly lastError: TaskError;
   readonly nextAttemptAt: Timestamp;
   readonly scheduler?: SchedulerDescriptor;
   readonly state: "RETRY_WAIT";
@@ -134,14 +140,15 @@ export interface SucceededTask<P, R> extends BaseTask<P> {
   readonly state: "SUCCEEDED";
 }
 
-export interface FailedTask<P> extends BaseTask<P> {
+export interface FailedTask<P, C = never> extends BaseTask<P> {
+  readonly checkpoint?: C;
   readonly lastError: TaskError;
   readonly state: "FAILED";
 }
 
 export type Task<P, R, C> =
-  | FailedTask<P>
-  | PendingTask<P>
+  | FailedTask<P, C>
+  | PendingTask<P, C>
   | RetryWaitingTask<P, C>
   | RunningTask<P, C>
   | SucceededTask<P, R>;
@@ -213,7 +220,7 @@ export function hasScheduler<P, R, C>(
   return "scheduler" in task && task.scheduler !== undefined;
 }
 
-export function isTerminal<P, R, C>(task: Task<P, R, C>): task is FailedTask<P> | SucceededTask<P, R> {
+export function isTerminal<P, R, C>(task: Task<P, R, C>): task is FailedTask<P, C> | SucceededTask<P, R> {
   return task.state === "FAILED" || task.state === "SUCCEEDED";
 }
 
