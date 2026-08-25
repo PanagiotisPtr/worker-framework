@@ -213,6 +213,36 @@ describe("WorkerFramework", () => {
     expect(stored === undefined ? undefined : hasScheduler(stored)).toBe(false);
   });
 
+  it("enqueues safely in one call and keeps duplicate publication idempotent", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const first = await subject.service.enqueueTask({ payload: { value: "work" } });
+    expect(first).toMatchObject({
+      cleanupApplied: true,
+      created: true,
+      published: true,
+    });
+    expect(subject.queue.published).toEqual(["generated-task"]);
+
+    const duplicate = await subject.service.enqueueTask({ payload: { value: "work" } });
+    expect(duplicate).toMatchObject({
+      cleanupApplied: false,
+      created: false,
+      published: false,
+    });
+    expect(subject.queue.published).toEqual(["generated-task"]);
+
+    const unpublished = await subject.service.createTask({
+      payload: { value: "unpublished" },
+      taskId: taskId("unpublished"),
+    });
+    const republished = await subject.service.enqueueTask({
+      payload: { value: "unpublished" },
+      taskId: unpublished.taskId,
+    });
+    expect(republished).toMatchObject({ created: false, published: true });
+    expect(subject.queue.published).toEqual(["generated-task", "unpublished"]);
+  });
+
   it("does not let metric errors or publisher failures violate task state", async () => {
     const queue = new RecordingQueue();
     queue.publishFailure = true;
@@ -266,6 +296,19 @@ describe("WorkerFramework", () => {
     await subject.service.publishInitial(created);
     expect(await subject.service.runMessage(message())).toEqual({ kind: "succeeded" });
     expect((await subject.repository.get(taskId("generated-task")))?.state).toBe("SUCCEEDED");
+  });
+
+  it("executes a claimed task without owning queue acknowledgement", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+
+    await expect(subject.service.executeTask(created.taskId)).resolves.toEqual({ kind: "succeeded" });
+    expect(subject.queue.deleted).toEqual([]);
+    await expect(subject.service.executeTask(created.taskId)).resolves.toEqual({
+      kind: "claim-not-available",
+      reason: "terminal",
+    });
   });
 
   it("deletes messages for non-claimable work and reports deletion failure after a claim", async () => {

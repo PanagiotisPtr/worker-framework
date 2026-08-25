@@ -78,6 +78,18 @@ export interface EmfFileMetricSinkConfiguration {
   readonly namespace: string;
 }
 
+export interface EmfLogMetricSinkConfiguration {
+  readonly clock: MetricClock;
+  readonly defaultDimensions?: Readonly<Record<string, string>>;
+  readonly maxEventBytes?: number;
+  readonly namespace: string;
+}
+
+/** A deliberately tiny output boundary that makes EMF suitable for Lambda stdout. */
+export interface MetricLineWriter {
+  readonly write: (line: string) => void | Promise<void>;
+}
+
 interface EmfMetricDefinition {
   readonly Name: string;
   readonly Unit?: MetricUnit;
@@ -116,6 +128,12 @@ const nodeFileSystem: MetricFileSystem = {
   },
   mkdir: async (path, options) => {
     await mkdir(path, options);
+  },
+};
+
+const standardOutputMetricLineWriter: MetricLineWriter = {
+  write: async (line) => {
+    process.stdout.write(line);
   },
 };
 
@@ -193,6 +211,23 @@ interface SerializationConfiguration {
   readonly namespace: string;
 }
 
+function validateSerializationConfiguration(
+  configuration: Pick<EmfLogMetricSinkConfiguration, "defaultDimensions" | "maxEventBytes" | "namespace">,
+): void {
+  validateName(configuration.namespace, "namespace");
+  if (
+    configuration.maxEventBytes !== undefined &&
+    (!Number.isSafeInteger(configuration.maxEventBytes) ||
+      configuration.maxEventBytes <= 0 ||
+      configuration.maxEventBytes > DEFAULT_MAX_EVENT_BYTES)
+  ) {
+    throw new MetricValidationError(
+      `maxEventBytes must be a positive safe integer no greater than ${DEFAULT_MAX_EVENT_BYTES}`,
+    );
+  }
+  validateDimensions(configuration.defaultDimensions ?? {});
+}
+
 function toJsonLine(event: MetricEvent, configuration: SerializationConfiguration): string {
   validateName(event.name, "metric name");
   validateMetricValue(event.value);
@@ -245,19 +280,9 @@ export class EmfFileMetricSink implements MetricSink {
     private readonly configuration: EmfFileMetricSinkConfiguration,
     private readonly fileSystem: MetricFileSystem = nodeFileSystem,
   ) {
-    validateName(configuration.namespace, "namespace");
+    validateSerializationConfiguration(configuration);
     if (configuration.filePath.trim().length === 0) {
       throw new MetricValidationError("filePath must be a non-empty string");
-    }
-    if (
-      configuration.maxEventBytes !== undefined &&
-      (!Number.isSafeInteger(configuration.maxEventBytes) ||
-        configuration.maxEventBytes <= 0 ||
-        configuration.maxEventBytes > DEFAULT_MAX_EVENT_BYTES)
-    ) {
-      throw new MetricValidationError(
-        `maxEventBytes must be a positive safe integer no greater than ${DEFAULT_MAX_EVENT_BYTES}`,
-      );
     }
     if (
       configuration.fileMode !== undefined &&
@@ -267,7 +292,6 @@ export class EmfFileMetricSink implements MetricSink {
     ) {
       throw new MetricValidationError("fileMode must be a Unix permission mask between 0 and 0o777");
     }
-    validateDimensions(configuration.defaultDimensions ?? {});
   }
 
   public async close(): Promise<void> {
@@ -294,6 +318,55 @@ export class EmfFileMetricSink implements MetricSink {
           ? { encoding: "utf8" }
           : { encoding: "utf8", mode: this.configuration.fileMode },
       );
+    });
+  }
+
+  public async flush(): Promise<void> {
+    await this.writeTail;
+  }
+
+  private async enqueue(operation: () => Promise<void>): Promise<void> {
+    const next = this.writeTail.then(operation, operation);
+    this.writeTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    await next;
+  }
+}
+
+/**
+ * Emits one EMF JSON line to a generic log stream.  Lambda forwards stdout to
+ * CloudWatch Logs, while other runtimes may provide their own writer.
+ */
+export class EmfLogMetricSink implements MetricSink {
+  private closed = false;
+  private writeTail: Promise<void> = Promise.resolve();
+
+  public constructor(
+    private readonly configuration: EmfLogMetricSinkConfiguration,
+    private readonly lineWriter: MetricLineWriter = standardOutputMetricLineWriter,
+  ) {
+    validateSerializationConfiguration(configuration);
+  }
+
+  public async close(): Promise<void> {
+    this.closed = true;
+    await this.flush();
+  }
+
+  public async emit(event: MetricEvent): Promise<void> {
+    if (this.closed) {
+      throw new MetricValidationError("Cannot emit after the metric sink is closed");
+    }
+    const line = toJsonLine(event, {
+      clock: this.configuration.clock,
+      defaultDimensions: this.configuration.defaultDimensions,
+      maxEventBytes: this.configuration.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES,
+      namespace: this.configuration.namespace,
+    });
+    await this.enqueue(async () => {
+      await this.lineWriter.write(line);
     });
   }
 

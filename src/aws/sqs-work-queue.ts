@@ -7,8 +7,15 @@ import {
   type SendMessageCommandOutput,
 } from "@aws-sdk/client-sqs";
 
-import { queueReceipt, taskId, type QueueReceipt } from "../contracts.js";
-import type { ReceiveOptions, ReceivedWorkMessage, WorkNotification, WorkQueue } from "../queue.js";
+import { queueReceipt, type QueueReceipt } from "../contracts.js";
+import {
+  decodeWorkNotification,
+  WorkNotificationFormatError,
+  type ReceiveOptions,
+  type ReceivedWorkMessage,
+  type WorkNotification,
+  type WorkQueue,
+} from "../queue.js";
 
 export interface SqsCommandClient {
   readonly send: {
@@ -22,36 +29,21 @@ export interface SqsWorkQueueConfiguration {
   readonly queueUrl: string;
 }
 
-export class QueueMessageFormatError extends Error {
+/** @deprecated Prefer WorkNotificationFormatError for transport-neutral parsing. */
+export class QueueMessageFormatError extends WorkNotificationFormatError {
   public constructor(message: string) {
     super(message);
     this.name = "QueueMessageFormatError";
   }
 }
 
-function parseTaskId(body: string | undefined): ReturnType<typeof taskId> {
-  if (body === undefined) {
-    throw new QueueMessageFormatError("SQS message body is missing");
-  }
-
-  let parsed: unknown;
+function parseTaskId(body: string | undefined): ReturnType<typeof decodeWorkNotification> {
   try {
-    parsed = JSON.parse(body);
-  } catch {
-    throw new QueueMessageFormatError("SQS message body is not valid JSON");
+    return decodeWorkNotification(body);
+  } catch (error) {
+    // decodeWorkNotification intentionally normalizes every parse failure.
+    throw new QueueMessageFormatError((error as WorkNotificationFormatError).message);
   }
-
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    Array.isArray(parsed) ||
-    !("taskId" in parsed) ||
-    typeof parsed.taskId !== "string"
-  ) {
-    throw new QueueMessageFormatError('SQS message body must be {"taskId":"..."}');
-  }
-
-  return taskId(parsed.taskId);
 }
 
 function requireReceipt(value: string | undefined): QueueReceipt {
@@ -130,4 +122,3 @@ export class SqsWorkQueue implements WorkQueue {
     }
   }
 }
-

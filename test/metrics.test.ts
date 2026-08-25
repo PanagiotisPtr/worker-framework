@@ -1,15 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
   EmfFileMetricSink,
+  EmfLogMetricSink,
   MetricEventTooLargeError,
   MetricValidationError,
   noopMetricSink,
   timestamp,
   type MetricFileSystem,
+  type MetricLineWriter,
 } from "../src/index.js";
 
 class RecordingFileSystem implements MetricFileSystem {
@@ -37,6 +39,18 @@ class RecordingFileSystem implements MetricFileSystem {
       throw new Error("mkdir failed");
     }
     this.directories.push(path);
+  };
+}
+
+class RecordingLineWriter implements MetricLineWriter {
+  public readonly lines: string[] = [];
+  public failure = false;
+
+  public readonly write = async (line: string): Promise<void> => {
+    if (this.failure) {
+      throw new Error("write failed");
+    }
+    this.lines.push(line);
   };
 }
 
@@ -210,6 +224,46 @@ describe("EmfFileMetricSink", () => {
     await expect(noopMetricSink.emit({ name: "metric", value: 1 })).resolves.toBeUndefined();
     await expect(noopMetricSink.flush()).resolves.toBeUndefined();
     await expect(noopMetricSink.close()).resolves.toBeUndefined();
+  });
+
+  it("writes serialized EMF lines to generic log writers", async () => {
+    const writer = new RecordingLineWriter();
+    const logSink = new EmfLogMetricSink(
+      {
+        clock,
+        defaultDimensions: { Service: "worker" },
+        namespace: "WorkerFramework",
+      },
+      writer,
+    );
+    await Promise.all([
+      logSink.emit({ name: "Tasks", value: 1 }),
+      logSink.emit({ name: "Latency", unit: "Milliseconds", value: 2 }),
+    ]);
+    await logSink.flush();
+    expect(writer.lines.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({ Service: "worker", Tasks: 1 }),
+      expect.objectContaining({ Latency: 2 }),
+    ]);
+
+    writer.failure = true;
+    await expect(logSink.emit({ name: "Tasks", value: 1 })).rejects.toThrow("write failed");
+    writer.failure = false;
+    await expect(logSink.emit({ name: "Tasks", value: 1 })).resolves.toBeUndefined();
+    await logSink.close();
+    await expect(logSink.emit({ name: "Tasks", value: 1 })).rejects.toThrow("closed");
+  });
+
+  it("supports the default stdout EMF writer", async () => {
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const logSink = new EmfLogMetricSink({ clock, namespace: "WorkerFramework" });
+      await logSink.emit({ name: "DefaultWriter", value: 1 });
+      await logSink.close();
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it("uses the production Node filesystem implementation when no adapter is supplied", async () => {

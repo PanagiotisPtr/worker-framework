@@ -5,6 +5,12 @@ export * from "./in-memory.js";
 export * from "./metrics.js";
 export * from "./queue.js";
 export * from "./repository.js";
+export * from "./runtime.js";
+export * from "./task.js";
 export * from "./aws/dynamodb-task-repository.js";
+export * from "./aws/dynamodb-task-document-codec.js";
+export * from "./aws/runtime.js";
 export * from "./aws/sqs-work-queue.js";
-
+export * from "./lambda/metrics.js";
+export * from "./lambda/scheduled.js";
+export * from "./lambda/sqs.js";

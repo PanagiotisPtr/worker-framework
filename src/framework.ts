@@ -63,6 +63,11 @@ export interface InitialPublishResult {
   readonly published: boolean;
 }
 
+export interface EnqueueTaskResult<P> extends InitialPublishResult {
+  readonly created: boolean;
+  readonly task: PendingTask<P>;
+}
+
 export interface ReconcileReport {
   readonly acquired: number;
   readonly cleanupApplied: number;
@@ -115,6 +120,44 @@ export class WorkerFramework<P, R, C> {
   }
 
   public async createTask(request: CreateTaskRequest<P>): Promise<PendingTask<P>> {
+    return (await this.createOrGetTask(request)).task;
+  }
+
+  /**
+   * Persists and publishes a task as one convenience operation.  A duplicate
+   * task that was already published has no scheduler descriptor and is left
+   * alone; a duplicate with its watchdog still present is safely republished.
+   */
+  public async enqueueTask(request: CreateTaskRequest<P>): Promise<EnqueueTaskResult<P>> {
+    const created = await this.createOrGetTask(request);
+    if (created.task.scheduler === undefined) {
+      return {
+        cleanupApplied: false,
+        created: created.created,
+        published: false,
+        task: created.task,
+      };
+    }
+
+    const publication = await this.publishInitial(created.task);
+    return { ...publication, created: created.created, task: created.task };
+  }
+
+  /** Executes a task without acknowledging a queue message.  This is the
+   * correct entry point for runtimes, such as Lambda event-source mappings,
+   * that own acknowledgement outside the framework. */
+  public async executeTask(taskId: TaskId): Promise<WorkerRunResult> {
+    const claim = await this.claimTask(taskId);
+    if (claim.kind === "not-claimable") {
+      await this.emit("ConditionalClaimRejected", { Reason: claim.reason });
+      return { kind: "claim-not-available", reason: claim.reason };
+    }
+    return this.executeClaim(claim.task);
+  }
+
+  private async createOrGetTask(
+    request: CreateTaskRequest<P>,
+  ): Promise<{ readonly created: boolean; readonly task: PendingTask<P> }> {
     const now = this.dependencies.clock.now();
     const taskId = request.taskId ?? this.dependencies.idGenerator.nextTaskId();
     const task: PendingTask<P> = {
@@ -140,17 +183,17 @@ export class WorkerFramework<P, R, C> {
       taskId,
       taskType: this.dependencies.configuration.taskType,
     };
-    const created = await this.dependencies.repository.create(task);
+    const result = await this.dependencies.repository.create(task);
 
-    if (created.kind === "created") {
+    if (result.kind === "created") {
       await this.emit("TaskCreated");
     }
 
-    if (created.task.state !== "PENDING") {
+    if (result.task.state !== "PENDING") {
       throw new Error("A duplicate task ID belongs to a non-pending task");
     }
 
-    return created.task;
+    return { created: result.kind === "created", task: result.task };
   }
 
   public async publishInitial(task: PendingTask<P>): Promise<InitialPublishResult> {
@@ -196,17 +239,7 @@ export class WorkerFramework<P, R, C> {
   }
 
   public async runMessage(message: ReceivedWorkMessage): Promise<WorkerRunResult> {
-    const now = this.dependencies.clock.now();
-    const claim = await this.dependencies.repository.claim({
-      leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
-      now,
-      schedulerShard: schedulerShardFor(
-        message.taskId,
-        this.dependencies.configuration.schedulerShardCount,
-      ),
-      taskId: message.taskId,
-      workerId: this.dependencies.workerId,
-    });
+    const claim = await this.claimTask(message.taskId);
 
     if (claim.kind === "not-claimable") {
       await this.deleteMessage(message);
@@ -221,6 +254,20 @@ export class WorkerFramework<P, R, C> {
     }
 
     return this.executeClaim(claim.task);
+  }
+
+  private async claimTask(taskId: TaskId): Promise<ClaimResult<P, R, C>> {
+    const now = this.dependencies.clock.now();
+    return this.dependencies.repository.claim({
+      leaseDurationMs: this.dependencies.configuration.leaseDurationMs,
+      now,
+      schedulerShard: schedulerShardFor(
+        taskId,
+        this.dependencies.configuration.schedulerShardCount,
+      ),
+      taskId,
+      workerId: this.dependencies.workerId,
+    });
   }
 
   private async deleteMessage(message: ReceivedWorkMessage): Promise<void> {
