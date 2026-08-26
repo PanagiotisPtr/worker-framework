@@ -13,6 +13,8 @@ import { describe, expect, it } from "vitest";
 import {
   DynamoDbTaskRepository,
   executionEpoch,
+  hasScheduler,
+  isTerminal,
   IndeterminateClaimConflictError,
   scheduleVersion,
   schedulerShard,
@@ -136,7 +138,9 @@ const codec: DynamoTaskDocumentCodec<Payload, Result, Checkpoint> = {
     maxFailures: task.maxFailures,
     recoveryCount: task.recoveryCount,
     scheduleVersion: Number(task.scheduleVersion),
-    ...(task.state === "FAILED" || task.state === "SUCCEEDED" || task.scheduler === undefined
+    // `hasScheduler` rather than listing the terminal states: a state added later — CANCELLED was
+    // — is terminal and carries no descriptor, and a hand-written list silently stops covering it.
+    ...(isTerminal(task) || !hasScheduler(task)
       ? {}
       : {
           schedulerAt: Number(task.scheduler.at),
