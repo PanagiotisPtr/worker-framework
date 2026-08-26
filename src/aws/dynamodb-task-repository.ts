@@ -24,6 +24,8 @@ import {
 } from "../contracts.js";
 import { IndeterminateClaimError } from "../repository.js";
 import type {
+  CancelTaskCommand,
+  CancelTaskResult,
   CheckpointCommand,
   ClaimInput,
   ClaimResult,
@@ -372,8 +374,11 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
         condition =
           "#state = :running AND #lease <= :cutoff AND #recovery < :maxRecoveries";
         break;
+      case "CANCELLED":
       case "FAILED":
       case "SUCCEEDED":
+        // A cancelled task is terminal in exactly the way a failed one is: nothing claims it, and
+        // only an explicit administrative action can bring it back.
         return { kind: "not-claimable", reason: "terminal", task: previous };
     }
 
@@ -664,6 +669,75 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     } while (exclusiveStartKey !== undefined && remaining > 0);
   }
 
+  /**
+   * Stops a task an operator no longer wants run.
+   *
+   * The condition refuses a task that is already terminal — cancelling something SUCCEEDED would
+   * rewrite history, and cancelling something already FAILED or CANCELLED changes nothing while
+   * looking like it did.
+   *
+   * **The epoch bump is what makes cancelling a RUNNING task safe.** A worker holding the task is
+   * fenced on `executionEpoch`, so once this lands its next checkpoint, heartbeat or completion is
+   * refused and it stops. Without the bump the worker would finish and write its own outcome over
+   * the cancellation, and the operator's decision would be silently undone by whichever process
+   * happened to be mid-flight.
+   *
+   * The scheduler descriptor goes with it: a terminal task must not sit in a shard the reconciler
+   * sweeps, or the repair path would keep finding work that was deliberately stopped.
+   */
+  public async cancel(input: CancelTaskCommand): Promise<CancelTaskResult<P, R, C>> {
+    const updated = await this.update({
+      ConditionExpression:
+        "#taskType = :taskType AND #state <> :succeeded AND #state <> :failed AND #state <> :cancelled",
+      ExpressionAttributeNames: {
+        "#cancelledAt": "cancelledAt",
+        "#epoch": "executionEpoch",
+        "#lease": "leaseExpiresAt",
+        "#legacyScheduler": "scheduler",
+        "#nextAttemptAt": "nextAttemptAt",
+        "#owner": "ownerId",
+        "#reason": "cancelledReason",
+        "#schedulerAt": "schedulerAt",
+        "#schedulerReason": "schedulerReason",
+        "#schedulerShard": "schedulerShard",
+        "#state": "state",
+        "#taskType": "taskType",
+        "#version": "scheduleVersion",
+      },
+      ExpressionAttributeValues: {
+        ":cancelled": "CANCELLED",
+        ":cancelledAt": timestampValue(input.now),
+        ":failed": "FAILED",
+        ":one": 1,
+        ":reason": input.reason,
+        ":succeeded": "SUCCEEDED",
+        ":taskType": String(input.taskType),
+      },
+      Key: { taskId: input.taskId },
+      UpdateExpression:
+        "SET #state = :cancelled, #reason = :reason, #cancelledAt = :cancelledAt, " +
+        "#epoch = #epoch + :one, #version = #version + :one " +
+        "REMOVE #owner, #lease, #nextAttemptAt, #schedulerAt, #schedulerReason, " +
+        "#schedulerShard, #legacyScheduler",
+    });
+
+    if (updated === undefined) {
+      // Either there is no such task, or it is already terminal. Read it back so the caller can
+      // say which — "already SUCCEEDED" is a different thing to tell an operator than "no such
+      // task", and neither is a fault.
+      const current = await this.get(input.taskId);
+      return current === undefined
+        ? { kind: "not-cancelled" }
+        : { kind: "not-cancelled", state: current.state };
+    }
+
+    if (updated.state !== "CANCELLED") {
+      throw new Error("Cancel update returned a task that is not CANCELLED");
+    }
+
+    return { kind: "cancelled", task: updated };
+  }
+
   public async recycleFailed(
     input: RecycleFailedCommand,
   ): Promise<RecycleFailedResult<P, R, C>> {
@@ -775,6 +849,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
       return { kind: "not-claimable", reason: "missing", task: undefined };
     }
     switch (current.state) {
+      case "CANCELLED":
       case "FAILED":
       case "SUCCEEDED":
         return { kind: "not-claimable", reason: "terminal", task: current };

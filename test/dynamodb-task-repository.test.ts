@@ -101,6 +101,19 @@ function succeeded(id = "task"): Task<Payload, Result, Checkpoint> {
   };
 }
 
+function cancelled(id = "task"): Task<Payload, Result, Checkpoint> {
+  const { scheduler: _scheduler, ...base } = pending(id);
+  return {
+    ...base,
+    attempt: 1,
+    cancelledReason: "queued by mistake",
+    checkpoint: { step: 7 },
+    executionEpoch: executionEpoch(2),
+    scheduleVersion: scheduleVersion(3),
+    state: "CANCELLED",
+  };
+}
+
 function failed(id = "task", failureCount = 0): FailedTask<Payload, Checkpoint> {
   const { scheduler: _scheduler, ...base } = pending(id);
   return {
@@ -939,5 +952,102 @@ describe("DynamoDbTaskRepository", () => {
     await expect(invalidRecovery.repository.claim(claimInput)).rejects.toThrow(
       "Recovery-limit update",
     );
+  });
+});
+
+describe("DynamoDbTaskRepository cancellation", () => {
+  const input = {
+    now: timestamp(50),
+    reason: "queued by mistake",
+    taskId: taskId("task"),
+    taskType: taskType("email"),
+  };
+
+  it("stops a task, bumps the epoch and clears the scheduler descriptor", async () => {
+    const subject = repository();
+    subject.client.responses.push(updateOutput(cancelled()));
+
+    await expect(subject.repository.cancel(input)).resolves.toMatchObject({
+      kind: "cancelled",
+      task: { state: "CANCELLED", cancelledReason: "queued by mistake", checkpoint: { step: 7 } },
+    });
+
+    const update = subject.client.commands[0] as UpdateCommand;
+
+    // Refuses anything already terminal: cancelling a SUCCEEDED task would rewrite history, and
+    // cancelling one already FAILED or CANCELLED changes nothing while looking like it did.
+    expect(update.input.ConditionExpression).toContain("#state <> :succeeded");
+    expect(update.input.ConditionExpression).toContain("#state <> :failed");
+    expect(update.input.ConditionExpression).toContain("#state <> :cancelled");
+
+    // THE line that makes cancelling a RUNNING task safe: the worker holding it is fenced on the
+    // epoch, so its next write is refused rather than overwriting the cancellation.
+    expect(update.input.UpdateExpression).toContain("#epoch = #epoch + :one");
+
+    // A terminal task must not sit in a shard the reconciler sweeps.
+    expect(update.input.UpdateExpression).toContain("#schedulerShard");
+    expect(update.input.UpdateExpression).toContain("REMOVE");
+  });
+
+  it("says which terminal state refused it, so an operator is told something useful", async () => {
+    const subject = repository();
+    subject.client.responses.push(conditionalFailure());
+    subject.client.responses.push(getOutput(succeeded()));
+
+    await expect(subject.repository.cancel(input)).resolves.toEqual({
+      kind: "not-cancelled",
+      state: "SUCCEEDED",
+    });
+  });
+
+  it("reports a task that is not there at all, without a state", async () => {
+    const subject = repository();
+    subject.client.responses.push(conditionalFailure());
+    subject.client.responses.push(getOutput(undefined));
+
+    await expect(subject.repository.cancel(input)).resolves.toEqual({ kind: "not-cancelled" });
+  });
+
+  it("refuses to believe an update that came back in another state", async () => {
+    const subject = repository();
+    subject.client.responses.push(updateOutput(succeeded()));
+
+    await expect(subject.repository.cancel(input)).rejects.toThrow("not CANCELLED");
+  });
+});
+
+describe("a cancelled task is not work", () => {
+  const claimInput = {
+    leaseDurationMs: 10,
+    maxRecoveries: 2,
+    now: timestamp(1),
+    schedulerShard: schedulerShard(0),
+    taskId: taskId("task"),
+    workerId: workerId("worker"),
+  };
+
+  it("is refused a claim, exactly as a failed one is", async () => {
+    const subject = repository();
+    subject.client.responses.push(getOutput(cancelled()));
+
+    await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "terminal",
+    });
+  });
+
+  it("is still refused when it is discovered only after a claim conflict", async () => {
+    // The read said something claimable, the conditional write disagreed, and the read-back finds
+    // that an operator cancelled it in between. That is not an indeterminate conflict to throw
+    // about — it is a decision somebody made.
+    const subject = repository();
+    subject.client.responses.push(getOutput(pending()));
+    subject.client.responses.push(conditionalFailure());
+    subject.client.responses.push(getOutput(cancelled()));
+
+    await expect(subject.repository.claim(claimInput)).resolves.toMatchObject({
+      kind: "not-claimable",
+      reason: "terminal",
+    });
   });
 });

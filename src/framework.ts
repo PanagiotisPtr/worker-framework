@@ -26,6 +26,7 @@ import {
 import type { MetricSink } from "./metrics.js";
 import type { BatchWorkQueue, ReceivedWorkMessage, WorkQueue } from "./queue.js";
 import type {
+  CancelTaskResult,
   ClaimResult,
   DispatchLease,
   NotClaimable,
@@ -41,6 +42,7 @@ export type FrameworkMetricName =
   | "LeaseLost"
   | "TaskCreated"
   | "TaskFailed"
+  | "TaskCancelled"
   | "TaskRecycled"
   | "TaskRetryScheduled"
   | "TaskSucceeded";
@@ -302,6 +304,37 @@ export class WorkerFramework<P, R, C> {
     }
     await this.emit("DispatchPublished");
     return { cleanupApplied, published: true };
+  }
+
+  /**
+   * Explicit administrative lifecycle action: stop a task an operator no longer wants run.
+   *
+   * Terminal, and deliberately NOT a failure. A service's parked-task alarm counts FAILED, so
+   * cancelling into that state would page whoever is on call about a decision an operator had just
+   * made on purpose. It is not SUCCEEDED either, which would claim the work was done.
+   *
+   * Nothing is published: the point is that nothing runs this again.
+   */
+  public async cancelTask(
+    taskId: TaskId,
+    reason: string,
+  ): Promise<CancelTaskResult<P, R, C>> {
+    if (reason.trim().length === 0) {
+      throw new TypeError("cancelTask requires a reason");
+    }
+
+    const cancelled = await this.dependencies.repository.cancel({
+      now: this.dependencies.clock.now(),
+      reason,
+      taskId,
+      taskType: this.dependencies.configuration.taskType,
+    });
+
+    if (cancelled.kind === "cancelled") {
+      await this.emit("TaskCancelled");
+    }
+
+    return cancelled;
   }
 
   /**

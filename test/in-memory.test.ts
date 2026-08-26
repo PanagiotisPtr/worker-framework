@@ -605,3 +605,140 @@ describe("InMemoryTaskRepository", () => {
     }
   });
 });
+
+describe("InMemoryTaskRepository cancellation", () => {
+  const cancelInput = {
+    now: timestamp(50),
+    reason: "queued by mistake",
+    taskId: taskId("task-1"),
+    taskType: taskType("email"),
+  };
+
+  it("stops a pending task and keeps why", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+    await repository.create(task());
+
+    const cancelled = await repository.cancel(cancelInput);
+
+    expect(cancelled).toMatchObject({
+      kind: "cancelled",
+      task: { state: "CANCELLED", cancelledReason: "queued by mistake" },
+    });
+
+    // Terminal: nothing claims it again. That is the whole point — an operator said stop.
+    expect(await repository.claim(claim)).toMatchObject({
+      kind: "not-claimable",
+      reason: "terminal",
+    });
+  });
+
+  it("fences the worker still holding a running task", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+    await repository.create(task());
+    const claimed = await repository.claim(claim);
+    expect(claimed.kind).toBe("claimed");
+
+    const before = claimed.kind === "claimed" ? claimed.task.executionEpoch : executionEpoch(0);
+    const cancelled = await repository.cancel(cancelInput);
+
+    expect(cancelled.kind).toBe("cancelled");
+
+    // The epoch moves, which is what makes cancelling a RUNNING task safe: the worker's next
+    // fenced write is refused, so it stops instead of writing its own outcome over the
+    // cancellation.
+    if (cancelled.kind === "cancelled") {
+      expect(Number(cancelled.task.executionEpoch)).toBeGreaterThan(Number(before));
+    }
+  });
+
+  it("keeps the checkpoint, because cancelling can be regretted", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+    await repository.create(task());
+    const claimed = await repository.claim(claim);
+    if (claimed.kind !== "claimed") throw new Error("expected a claim");
+
+    const written = await repository.checkpoint({
+      checkpoint: { cursor: 7 },
+      epoch: claimed.task.executionEpoch,
+      now: timestamp(20),
+      taskId: taskId("task-1"),
+      workerId: workerId("worker-1"),
+    });
+    expect(written.kind).toBe("applied");
+
+    const cancelled = await repository.cancel(cancelInput);
+
+    expect(cancelled).toMatchObject({ kind: "cancelled", task: { checkpoint: { cursor: 7 } } });
+  });
+
+  it("refuses a task that is already terminal, and says which state", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+    await repository.create(task());
+    const claimed = await repository.claim(claim);
+    if (claimed.kind !== "claimed") throw new Error("expected a claim");
+
+    const done = await repository.complete({
+      epoch: claimed.task.executionEpoch,
+      now: timestamp(30),
+      result: { delivered: true },
+      taskId: taskId("task-1"),
+      workerId: workerId("worker-1"),
+    });
+    expect(done.kind).toBe("applied");
+
+    // Cancelling something that has already succeeded would rewrite history.
+    expect(await repository.cancel(cancelInput)).toEqual({
+      kind: "not-cancelled",
+      state: "SUCCEEDED",
+    });
+  });
+
+  it("refuses a task that does not exist, or belongs to another type", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+
+    expect(await repository.cancel(cancelInput)).toEqual({ kind: "not-cancelled" });
+
+    await repository.create(task());
+    expect(
+      await repository.cancel({ ...cancelInput, taskType: taskType("sms") }),
+    ).toEqual({ kind: "not-cancelled" });
+  });
+});
+
+describe("InMemoryTaskRepository cancels waiting work", () => {
+  it("keeps the error a retrying task was carrying", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>();
+    await repository.create(task());
+    const claimed = await repository.claim(claim);
+    if (claimed.kind !== "claimed") throw new Error("expected a claim");
+
+    await repository.fail({
+      epoch: claimed.task.executionEpoch,
+      error: { code: "TRANSIENT", message: "the provider was down" },
+      now: timestamp(20),
+      retryDelayMs: 1_000,
+      retryable: true,
+      schedulerShard: schedulerShard(0),
+      taskId: taskId("task-1"),
+      workerId: workerId("worker-1"),
+    });
+
+    const cancelled = await repository.cancel({
+      now: timestamp(50),
+      reason: "the provider is not coming back",
+      taskId: taskId("task-1"),
+      taskType: taskType("email"),
+    });
+
+    // Why it was retrying is worth keeping: an operator reading this months later wants both the
+    // fault that put it there and the decision that stopped it.
+    expect(cancelled).toMatchObject({
+      kind: "cancelled",
+      task: {
+        cancelledReason: "the provider is not coming back",
+        lastError: { code: "TRANSIENT" },
+        state: "CANCELLED",
+      },
+    });
+  });
+});

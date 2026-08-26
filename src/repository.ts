@@ -118,6 +118,28 @@ export type RecycleFailedResult<P, R, C> =
   | { readonly kind: "recycled"; readonly task: import("./contracts.js").PendingTask<P, C> }
   | { readonly kind: "not-recycled" };
 
+/**
+ * An operator stopping a task.
+ *
+ * `reason` is required, and required for a reason: a cancelled task found months later has to say
+ * why somebody stopped it, and the alternative is a terminal record indistinguishable from a bug.
+ */
+export interface CancelTaskCommand {
+  readonly now: Timestamp;
+  readonly reason: string;
+  readonly taskId: TaskId;
+  readonly taskType: import("./contracts.js").TaskType;
+}
+
+/**
+ * `not-cancelled` covers three things a caller wants to tell apart from a fault: no such task, a
+ * task of another type, and a task that has already reached a terminal state. `state` says which,
+ * where it can be known, so a CLI can print "already SUCCEEDED" rather than a bare refusal.
+ */
+export type CancelTaskResult<P, R, C> =
+  | { readonly kind: "cancelled"; readonly task: import("./contracts.js").CancelledTask<P, C> }
+  | { readonly kind: "not-cancelled"; readonly state?: TaskState };
+
 export interface DispatchLease {
   readonly expectedAt: Timestamp;
   readonly expectedEpoch: ExecutionEpoch;
@@ -171,4 +193,21 @@ export interface TaskRepository<P, R, C> {
   readonly recycleFailed: (
     input: RecycleFailedCommand,
   ) => Promise<RecycleFailedResult<P, R, C>>;
+
+  /**
+   * Stops a task an operator no longer wants run.
+   *
+   * Refuses a task that has already reached a terminal state: cancelling something that has
+   * SUCCEEDED would rewrite history, and cancelling something already FAILED or CANCELLED changes
+   * nothing while looking like it did.
+   *
+   * A RUNNING task IS cancellable, and the execution epoch is advanced when it is. That is what
+   * makes it safe: the worker still holding the task is fenced on its epoch, so its next
+   * checkpoint, heartbeat or completion is refused and it stops rather than writing over the
+   * cancellation. Without the bump an operator's cancel would be silently undone by whichever
+   * worker happened to finish afterwards.
+   */
+  readonly cancel: (
+    input: CancelTaskCommand,
+  ) => Promise<CancelTaskResult<P, R, C>>;
 }

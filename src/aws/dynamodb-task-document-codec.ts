@@ -306,6 +306,29 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
             lastError: taskError(value.lastError),
             state: "FAILED",
           };
+        case "CANCELLED": {
+          if (descriptor !== undefined) {
+            return fail("CANCELLED tasks cannot have a scheduler descriptor");
+          }
+
+          // The reason is required on the wire as well as in the type: a cancelled task found
+          // months later has to say why somebody stopped it, and a record without one is a record
+          // that lost the only thing distinguishing a deliberate stop from a bug.
+          const reason = value.cancelledReason;
+          if (typeof reason !== "string" || reason.length === 0) {
+            return fail("CANCELLED tasks must carry a cancelledReason");
+          }
+
+          return {
+            ...base,
+            ...optionalCheckpoint(value, definition.checkpointCodec),
+            ...(value.lastError === undefined
+              ? {}
+              : { lastError: taskError(value.lastError) }),
+            cancelledReason: reason,
+            state: "CANCELLED",
+          };
+        }
         default:
           return fail("state is invalid");
       }
@@ -365,6 +388,18 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
           };
         case "SUCCEEDED":
           return { ...base, result: encoded(definition.resultCodec, task.result, "result"), state: task.state };
+        case "CANCELLED":
+          return {
+            ...base,
+            ...(task.checkpoint === undefined
+              ? {}
+              : { checkpoint: encodedCheckpoint(definition.checkpointCodec, task.checkpoint) }),
+            // Kept, because cancelling is a decision that can be regretted: what was banked is
+            // what a recycle would resume from.
+            ...(task.lastError === undefined ? {} : { lastError: taskError(task.lastError) }),
+            cancelledReason: task.cancelledReason,
+            state: task.state,
+          };
         case "FAILED":
           return {
             ...base,

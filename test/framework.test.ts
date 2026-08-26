@@ -714,3 +714,51 @@ describe("WorkerFramework", () => {
     await expect(subject.service.publishInitial(withoutScheduler)).rejects.toThrow("watchdog");
   });
 });
+
+describe("cancelling", () => {
+  it("stops a task terminally, counts it apart from a failure, and keeps the checkpoint", async () => {
+    const subject = framework(async (context) => {
+      expect((await context.checkpoint({ step: 3 })).kind).toBe("applied");
+      return { kind: "succeeded", result: { value: "done" } };
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+
+    const cancelled = await subject.service.cancelTask(created.taskId, "queued by mistake");
+
+    expect(cancelled).toMatchObject({
+      kind: "cancelled",
+      task: { state: "CANCELLED", cancelledReason: "queued by mistake" },
+    });
+
+    // Counted as its own thing. A service's parked-task alarm counts FAILED, so cancelling into
+    // that state would page whoever is on call about a decision an operator just made on purpose.
+    const events = (subject.metrics as RecordingMetrics).events.map((event) => event.name);
+    expect(events).toContain("TaskCancelled");
+    expect(events).not.toContain("TaskFailed");
+
+    // Nothing runs it again — the message that was already on the queue finds it terminal.
+    await expect(subject.service.runMessage(message())).resolves.not.toEqual({ kind: "succeeded" });
+  });
+
+  it("refuses a task that has already finished, and says so rather than throwing", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "succeeded" });
+
+    await expect(subject.service.cancelTask(created.taskId, "too late")).resolves.toEqual({
+      kind: "not-cancelled",
+      state: "SUCCEEDED",
+    });
+  });
+
+  it("requires a reason", async () => {
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }));
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+
+    // A cancelled task found months later has to say why somebody stopped it.
+    await expect(subject.service.cancelTask(created.taskId, "   ")).rejects.toThrow("reason");
+  });
+});

@@ -1,6 +1,8 @@
-import { addMilliseconds, epochValue, executionEpoch, hasScheduler, scheduleVersion, timestampValue, type BaseTask, type ClaimedTask, type FailedTask, type FencedWriteResult, type PendingTask, type RetryWaitingTask, type RunningTask, type ScheduleVersion, type SchedulerDescriptor, type SucceededTask, type Task, type TaskError, type TaskId, type Timestamp } from "./contracts.js";
+import { addMilliseconds, epochValue, executionEpoch, hasScheduler, isTerminal, scheduleVersion, timestampValue, type BaseTask, type CancelledTask, type ClaimedTask, type FailedTask, type FencedWriteResult, type PendingTask, type RetryWaitingTask, type RunningTask, type ScheduleVersion, type SchedulerDescriptor, type SucceededTask, type Task, type TaskError, type TaskId, type Timestamp } from "./contracts.js";
 import { IndeterminateClaimError } from "./repository.js";
 import type {
+  CancelTaskCommand,
+  CancelTaskResult,
   CheckpointCommand,
   Claimed,
   ClaimInput,
@@ -259,6 +261,7 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
           return { kind: "recovery-limit-reached", task: failed };
         }
         return this.claimTask(current, input, "expired-lease");
+      case "CANCELLED":
       case "FAILED":
       case "SUCCEEDED":
         return { kind: "not-claimable", reason: "terminal", task: current };
@@ -411,6 +414,37 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     for (const task of due) {
       yield { scheduler: task.scheduler, task };
     }
+  }
+
+  public async cancel(input: CancelTaskCommand): Promise<CancelTaskResult<P, R, C>> {
+    const current = this.tasks.get(input.taskId);
+    if (current === undefined || current.taskType !== input.taskType) {
+      return { kind: "not-cancelled" };
+    }
+
+    if (isTerminal(current)) {
+      // Cancelling something already terminal changes nothing while looking like it did.
+      return { kind: "not-cancelled", state: current.state };
+    }
+
+    const cancelled: CancelledTask<P, C> = {
+      ...baseOf(current),
+      ...("checkpoint" in current && current.checkpoint !== undefined
+        ? { checkpoint: current.checkpoint }
+        : {}),
+      ...("lastError" in current && current.lastError !== undefined
+        ? { lastError: current.lastError }
+        : {}),
+      cancelledReason: input.reason,
+      // The epoch moves even in memory, so that the fencing this relies on is exercised by the
+      // tests rather than only asserted about DynamoDB.
+      executionEpoch: executionEpoch(epochValue(current.executionEpoch) + 1),
+      scheduleVersion: nextVersion(current.scheduleVersion),
+      state: "CANCELLED",
+    };
+
+    this.tasks.set(cancelled.taskId, cancelled);
+    return { kind: "cancelled", task: cancelled };
   }
 
   public async recycleFailed(

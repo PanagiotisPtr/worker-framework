@@ -45,11 +45,25 @@ export interface InitialTaskDispatcher<P, C = never> {
   ) => Promise<readonly InitialBatchPublishResult[]>;
 }
 
-export interface TaskAdministrator<P, C = never> {
+export interface TaskAdministrator<P, R = unknown, C = never> {
   /** Re-opens only FAILED work, preserving its checkpoint and republishing it. */
   readonly recycleFailed: (
     taskId: TaskId,
   ) => Promise<import("./framework.js").RecycleFailedTaskResult<P, C>>;
+
+  /**
+   * Stops work an operator no longer wants run. Terminal, and NOT a failure — see `cancelTask`.
+   *
+   * The reason is required: a cancelled task found months later has to say why somebody stopped
+   * it, or it is indistinguishable from a bug.
+   */
+  readonly cancel: (
+    taskId: TaskId,
+    reason: string,
+  ) => Promise<import("./repository.js").CancelTaskResult<P, R, C>>;
+
+  /** Reads one task, whatever state it is in, for an operator to look at. */
+  readonly get: (taskId: TaskId) => Promise<import("./contracts.js").Task<P, R, C> | undefined>;
 }
 
 export interface WorkerExecutor {
@@ -64,7 +78,7 @@ export interface Reconciler {
 }
 
 export interface WorkerRuntime<P, R, C> {
-  readonly admin: TaskAdministrator<P, C>;
+  readonly admin: TaskAdministrator<P, R, C>;
   readonly client: TaskClient<P, C>;
   readonly initialDispatcher: InitialTaskDispatcher<P, C>;
   readonly reconciler: Reconciler;
@@ -114,6 +128,8 @@ export function createWorkerRuntime<P, R, C>(
   return {
     admin: {
       recycleFailed: async (nextTaskId) => framework.recycleFailedTask(nextTaskId),
+      cancel: async (nextTaskId, reason) => framework.cancelTask(nextTaskId, reason),
+      get: async (nextTaskId) => dependencies.repository.get(nextTaskId),
     },
     client: {
       create: async (payload, options) =>

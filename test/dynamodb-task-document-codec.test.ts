@@ -145,6 +145,19 @@ const tasks: readonly Task<Payload, Result, Checkpoint>[] = [
     lastError: { code: "FAILED", message: "resume later" },
     state: "FAILED",
   },
+  // Appended rather than inserted: tests below index into this array by position, so anything
+  // added in the middle silently re-points them at a different state.
+  //
+  // A cancelled task carries its reason, and keeps whatever it had banked — cancelling is a
+  // decision that can be regretted.
+  { ...base, cancelledReason: "queued by mistake", state: "CANCELLED" },
+  {
+    ...base,
+    cancelledReason: "customer left",
+    checkpoint: { cursor: 3 },
+    lastError: { code: "RETRY", message: "an earlier attempt failed" },
+    state: "CANCELLED",
+  },
 ];
 
 describe("createDynamoTaskDocumentCodec", () => {
@@ -323,5 +336,35 @@ describe("createDynamoTaskDocumentCodec", () => {
       );
       expect(() => codec.decode(item)).toThrow("checkpoint codec threw during decode");
     }
+  });
+});
+
+describe("cancelled task documents", () => {
+  it("refuses a cancelled document with no reason", () => {
+    const codec = createDynamoTaskDocumentCodec(definition);
+    const item = codec.encode({ ...base, cancelledReason: "queued by mistake", state: "CANCELLED" });
+
+    // A cancelled task found months later has to say why somebody stopped it. Without the reason
+    // it is indistinguishable from a bug, which is the one thing cancelling exists not to look
+    // like.
+    const { cancelledReason: _reason, ...withoutReason } = item;
+    expect(() => codec.decode(withoutReason)).toThrow(/cancelledReason/);
+    expect(() => codec.decode({ ...item, cancelledReason: "" })).toThrow(/cancelledReason/);
+  });
+
+  it("refuses a cancelled document that still sits in a scheduler shard", () => {
+    const codec = createDynamoTaskDocumentCodec(definition);
+    const item = codec.encode({ ...base, cancelledReason: "queued by mistake", state: "CANCELLED" });
+
+    // A terminal task in a shard is work the reconciler would keep finding after somebody stopped
+    // it deliberately.
+    expect(() =>
+      codec.decode({
+        ...item,
+        schedulerAt: 5,
+        schedulerReason: "DISPATCH_WATCHDOG",
+        schedulerShard: 1,
+      }),
+    ).toThrow(/scheduler descriptor/);
   });
 });

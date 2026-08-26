@@ -266,6 +266,21 @@ describe("developer experience facades", () => {
     });
     expect(adminQueue.published).toEqual(["admin-task"]);
 
+    // The other two things an operator needs from a runtime: look at a task, and stop one.
+    await expect(adminRuntime.admin.get(taskId("admin-task"))).resolves.toMatchObject({
+      state: "PENDING",
+    });
+
+    await expect(
+      adminRuntime.admin.cancel(taskId("admin-task"), "customer left"),
+    ).resolves.toMatchObject({
+      kind: "cancelled",
+      task: { cancelledReason: "customer left", state: "CANCELLED" },
+    });
+
+    // Nothing is published: the point of cancelling is that nothing runs it again.
+    expect(adminQueue.published).toEqual(["admin-task"]);
+
     const defaultRuntime = createWorkerRuntime({
       configuration,
       repository: new InMemoryTaskRepository<Payload, Result, Checkpoint>(),

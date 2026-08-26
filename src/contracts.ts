@@ -88,7 +88,24 @@ export interface TaskError {
   readonly message: string;
 }
 
-export type TaskState = "FAILED" | "PENDING" | "RETRY_WAIT" | "RUNNING" | "SUCCEEDED";
+/**
+ * `CANCELLED` is terminal and is NOT a failure.
+ *
+ * The distinction is the whole reason it exists. An operator who stops a task — work that was
+ * queued by mistake, a job for a customer who has gone, a backlog being drained by hand — needs it
+ * to stop being run, and needs it not to look like a fault: a service's parked-task alarm counts
+ * FAILED, so cancelling into FAILED would page whoever is on call for a decision they just made
+ * deliberately.
+ *
+ * It is also not `SUCCEEDED`, which would claim the work was done.
+ */
+export type TaskState =
+  | "CANCELLED"
+  | "FAILED"
+  | "PENDING"
+  | "RETRY_WAIT"
+  | "RUNNING"
+  | "SUCCEEDED";
 export type SchedulerReason = "DISPATCH_WATCHDOG" | "LEASE_EXPIRY" | "RETRY";
 
 export interface SchedulerDescriptor {
@@ -146,7 +163,23 @@ export interface FailedTask<P, C = never> extends BaseTask<P> {
   readonly state: "FAILED";
 }
 
+/**
+ * A task an operator stopped.
+ *
+ * The checkpoint is kept, like a failed task's, because cancelling is a decision that can be
+ * regretted: what was banked is what a recycle would resume from. `cancelledReason` is free text
+ * the operator supplied, so a task found months later says who stopped it and why rather than
+ * only that somebody did.
+ */
+export interface CancelledTask<P, C = never> extends BaseTask<P> {
+  readonly checkpoint?: C;
+  readonly lastError?: TaskError;
+  readonly cancelledReason: string;
+  readonly state: "CANCELLED";
+}
+
 export type Task<P, R, C> =
+  | CancelledTask<P, C>
   | FailedTask<P, C>
   | PendingTask<P, C>
   | RetryWaitingTask<P, C>
@@ -220,8 +253,10 @@ export function hasScheduler<P, R, C>(
   return "scheduler" in task && task.scheduler !== undefined;
 }
 
-export function isTerminal<P, R, C>(task: Task<P, R, C>): task is FailedTask<P, C> | SucceededTask<P, R> {
-  return task.state === "FAILED" || task.state === "SUCCEEDED";
+export function isTerminal<P, R, C>(
+  task: Task<P, R, C>,
+): task is CancelledTask<P, C> | FailedTask<P, C> | SucceededTask<P, R> {
+  return task.state === "FAILED" || task.state === "SUCCEEDED" || task.state === "CANCELLED";
 }
 
 export function normalizeThrownError(error: unknown): TaskError {
