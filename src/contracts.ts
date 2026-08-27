@@ -205,7 +205,29 @@ export interface TaskOutcomeFailure {
   readonly kind: "failed";
 }
 
-export type TaskOutcome<R> = TaskOutcomeFailure | TaskOutcomeRetry | TaskOutcomeSuccess<R>;
+/**
+ * The work's SUBJECT no longer exists, so there is nothing left to do.
+ *
+ * This is not a failure and must not be counted as one. A poster whose clip was deleted, a purge
+ * whose bytes are already gone, a transcode whose source has been destroyed — in each case nothing
+ * went wrong, and there is no attempt that could go better. Reported as `retry` it burns the whole
+ * retry budget re-proving the same absence; reported as `failed` it parks with an error that reads
+ * like a fault and trips every alarm that counts failures.
+ *
+ * It lands the task in `CANCELLED`, which already means "terminal, deliberately, and not a
+ * failure" — the same state an operator's cancel produces, reached by the task itself.
+ */
+export interface TaskOutcomeAbandoned {
+  readonly kind: "abandoned";
+  /** Why there was nothing to do. Stored as the cancellation reason. */
+  readonly reason: string;
+}
+
+export type TaskOutcome<R> =
+  | TaskOutcomeAbandoned
+  | TaskOutcomeFailure
+  | TaskOutcomeRetry
+  | TaskOutcomeSuccess<R>;
 
 export interface TaskDefinition<P, R, C> {
   readonly checkpointCodec?: Codec<C>;

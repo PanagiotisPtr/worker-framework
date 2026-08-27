@@ -742,3 +742,78 @@ describe("InMemoryTaskRepository cancels waiting work", () => {
     });
   });
 });
+
+describe("InMemoryTaskRepository abandonment", () => {
+  /**
+   * A task that failed once, was retried, and only then discovered its subject was gone. The
+   * error from the earlier attempt is worth keeping — it is the record of what was tried before
+   * anyone worked out there was nothing to try.
+   */
+  it("retires a task into CANCELLED, keeping its checkpoint and its earlier error", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
+    const first = await repository.claim(claim);
+    if (first.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+
+    await repository.checkpoint({
+      checkpoint: { cursor: 7 },
+      epoch: first.task.executionEpoch,
+      now: timestamp(11),
+      taskId: first.task.taskId,
+      workerId: first.task.ownerId,
+    });
+
+    await repository.fail({
+      epoch: first.task.executionEpoch,
+      error: { code: "READ_FAILED", message: "could not read the source" },
+      now: timestamp(11),
+      retryDelayMs: 0,
+      retryable: true,
+      schedulerShard: schedulerShard(0),
+      taskId: first.task.taskId,
+      workerId: first.task.ownerId,
+    });
+
+    const second = await repository.claim({ ...claim, now: timestamp(40) });
+    if (second.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+
+    await expect(
+      repository.abandon({
+        epoch: second.task.executionEpoch,
+        now: timestamp(41),
+        reason: "source object no longer exists",
+        taskId: second.task.taskId,
+        workerId: second.task.ownerId,
+      }),
+    ).resolves.toMatchObject({
+      kind: "applied",
+      task: {
+        cancelledReason: "source object no longer exists",
+        checkpoint: { cursor: 7 },
+        lastError: { code: "READ_FAILED" },
+        state: "CANCELLED",
+      },
+    });
+  });
+
+  it("refuses to retire a task the caller no longer holds", async () => {
+    const repository = new InMemoryTaskRepository<Payload, Result, Checkpoint>([task()]);
+    const claimed = await repository.claim(claim);
+    if (claimed.kind !== "claimed") {
+      throw new Error("test setup failed");
+    }
+
+    await expect(
+      repository.abandon({
+        epoch: claimed.task.executionEpoch,
+        now: timestamp(11),
+        reason: "gone",
+        taskId: claimed.task.taskId,
+        workerId: workerId("someone-else"),
+      }),
+    ).resolves.toMatchObject({ kind: "rejected" });
+  });
+});

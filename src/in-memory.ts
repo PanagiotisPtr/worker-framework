@@ -1,6 +1,7 @@
 import { addMilliseconds, epochValue, executionEpoch, hasScheduler, isTerminal, scheduleVersion, timestampValue, type BaseTask, type CancelledTask, type ClaimedTask, type FailedTask, type FencedWriteResult, type PendingTask, type RetryWaitingTask, type RunningTask, type ScheduleVersion, type SchedulerDescriptor, type SucceededTask, type Task, type TaskError, type TaskId, type Timestamp } from "./contracts.js";
 import { IndeterminateClaimError } from "./repository.js";
 import type {
+  AbandonTaskCommand,
   CancelTaskCommand,
   CancelTaskResult,
   CheckpointCommand,
@@ -414,6 +415,41 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     for (const task of due) {
       yield { scheduler: task.scheduler, task };
     }
+  }
+
+  /**
+   * The in-memory mirror of the fenced abandon.
+   *
+   * Same guard as `complete` — the caller must still hold the lease it claimed with. Unlike
+   * `cancel`, the epoch does NOT move: cancel is an outsider fencing whoever holds the task, and
+   * abandon IS that holder, already fenced by `isFenced`. Bumping here would be fencing itself.
+   */
+  public async abandon(
+    input: AbandonTaskCommand,
+  ): Promise<
+    | { readonly kind: "applied"; readonly task: CancelledTask<P, C> }
+    | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined }
+  > {
+    const current = this.tasks.get(input.taskId);
+    if (!isFenced(current, input)) {
+      return { kind: "rejected", task: current };
+    }
+
+    const abandoned: CancelledTask<P, C> = {
+      ...baseOf(current),
+      ...("checkpoint" in current && current.checkpoint !== undefined
+        ? { checkpoint: current.checkpoint }
+        : {}),
+      ...("lastError" in current && current.lastError !== undefined
+        ? { lastError: current.lastError }
+        : {}),
+      cancelledReason: input.reason,
+      scheduleVersion: nextVersion(current.scheduleVersion),
+      state: "CANCELLED",
+    };
+
+    this.tasks.set(abandoned.taskId, abandoned);
+    return { kind: "applied", task: abandoned };
   }
 
   public async cancel(input: CancelTaskCommand): Promise<CancelTaskResult<P, R, C>> {

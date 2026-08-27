@@ -762,3 +762,84 @@ describe("cancelling", () => {
     await expect(subject.service.cancelTask(created.taskId, "   ")).rejects.toThrow("reason");
   });
 });
+
+describe("abandoning", () => {
+  /**
+   * The case this exists for: the work's SUBJECT is gone. A poster whose clip was deleted, a
+   * transcode whose source was destroyed. Nothing went wrong and no attempt could go better.
+   */
+  it("retires the task into CANCELLED and does not count it as a failure", async () => {
+    const subject = framework(async () => ({
+      kind: "abandoned",
+      reason: "source object no longer exists",
+    }));
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "abandoned" });
+
+    const stored = await subject.repository.get(created.taskId);
+    expect(stored).toMatchObject({
+      state: "CANCELLED",
+      cancelledReason: "source object no longer exists",
+    });
+
+    // The whole point. Reported as `failed` this would park with an error that reads like a fault
+    // and trip every alarm that counts failures — for a clip somebody deleted on purpose.
+    const events = (subject.metrics as RecordingMetrics).events.map((event) => event.name);
+    expect(events).toContain("TaskAbandoned");
+    expect(events).not.toContain("TaskFailed");
+  });
+
+  it("spends no retries, because there is no attempt that could go better", async () => {
+    let attempts = 0;
+    const subject = framework(async () => {
+      attempts += 1;
+      return { kind: "abandoned", reason: "gone" };
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    await subject.service.runMessage(message());
+
+    // Reported as `retry` this would re-prove the same absence until the budget ran out — eight
+    // ffmpeg invocations for a poster, twenty-five for a transcode.
+    expect(attempts).toBe(1);
+    await expect(subject.service.runMessage(message())).resolves.not.toEqual({ kind: "abandoned" });
+  });
+
+  it("keeps the checkpoint, so the decision can be undone", async () => {
+    const subject = framework(async (context) => {
+      expect((await context.checkpoint({ step: 3 })).kind).toBe("applied");
+      return { kind: "abandoned", reason: "gone" };
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+    await subject.service.runMessage(message());
+
+    expect(await subject.repository.get(created.taskId)).toMatchObject({
+      checkpoint: { step: 3 },
+      state: "CANCELLED",
+    });
+  });
+
+  it("is refused when the lease has moved on, rather than retiring another worker's task", async () => {
+    const subject = framework(async (context) => {
+      // Somebody else takes the task over mid-flight; this worker's write must not land.
+      await subject.repository.cancel({
+        now: context.task.leaseExpiresAt,
+        reason: "taken over",
+        taskId: context.task.taskId,
+        taskType: context.task.taskType,
+      });
+      return { kind: "abandoned", reason: "gone" };
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.publishInitial(created);
+
+    await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
+  });
+});

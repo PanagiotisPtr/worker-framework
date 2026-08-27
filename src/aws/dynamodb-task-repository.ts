@@ -477,6 +477,55 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     return { kind: "applied", task: updated };
   }
 
+  /**
+   * Retires a task the worker holds, because the work has no subject left.
+   *
+   * The same fenced condition `complete` carries: a worker whose lease has moved on must not be
+   * able to retire a task another worker is now running. The scheduler descriptor is removed for
+   * the same reason `cancel` removes it — a CANCELLED task must not sit in a shard the reconciler
+   * sweeps, and the codec refuses to decode one that does.
+   *
+   * The checkpoint is KEPT, exactly as an operator's cancel keeps it. Abandoning is a decision
+   * that can be regretted, and what was banked is what a recycle would resume from.
+   */
+  public async abandon(
+    input: import("../repository.js").AbandonTaskCommand,
+  ): Promise<
+    | { readonly kind: "applied"; readonly task: import("../contracts.js").CancelledTask<P, C> }
+    | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined }
+  > {
+    const condition = fencedCondition(input);
+    const updated = await this.update({
+      ...condition,
+      ExpressionAttributeNames: {
+        ...condition.ExpressionAttributeNames,
+        "#cancelledReason": "cancelledReason",
+        "#legacyScheduler": "scheduler",
+        "#nextAttemptAt": "nextAttemptAt",
+        "#result": "result",
+        "#schedulerAt": "schedulerAt",
+        "#schedulerReason": "schedulerReason",
+        "#schedulerShard": "schedulerShard",
+        "#version": "scheduleVersion",
+      },
+      ExpressionAttributeValues: {
+        ...condition.ExpressionAttributeValues,
+        ":cancelled": "CANCELLED",
+        ":one": 1,
+        ":reason": input.reason,
+      },
+      Key: { taskId: input.taskId },
+      UpdateExpression:
+        "SET #state = :cancelled, #cancelledReason = :reason, #version = #version + :one " +
+        "REMOVE #owner, #lease, #nextAttemptAt, #schedulerReason, #schedulerAt, " +
+        "#schedulerShard, #legacyScheduler, #result",
+    });
+    if (updated?.state !== "CANCELLED") {
+      return { kind: "rejected", task: updated ?? (await this.get(input.taskId)) };
+    }
+    return { kind: "applied", task: updated };
+  }
+
   public async create(task: PendingTask<P, C>): Promise<CreateTaskResult<P, R, C>> {
     try {
       await this.client.send(

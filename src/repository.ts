@@ -124,6 +124,19 @@ export type RecycleFailedResult<P, R, C> =
  * `reason` is required, and required for a reason: a cancelled task found months later has to say
  * why somebody stopped it, and the alternative is a terminal record indistinguishable from a bug.
  */
+/**
+ * A worker retiring its own task because the work no longer has a subject.
+ *
+ * FENCED, unlike `CancelTaskCommand`. That one is an operator acting from outside and deliberately
+ * ignores ownership; this one is the holder of the lease speaking, so it carries the same guard as
+ * `complete` — a worker whose lease has moved on must not be able to retire a task somebody else
+ * is now running.
+ */
+export interface AbandonTaskCommand extends FencedCommand {
+  /** Why there was nothing to do. Stored as the cancellation reason. */
+  readonly reason: string;
+}
+
 export interface CancelTaskCommand {
   readonly now: Timestamp;
   readonly reason: string;
@@ -207,6 +220,13 @@ export interface TaskRepository<P, R, C> {
    * cancellation. Without the bump an operator's cancel would be silently undone by whichever
    * worker happened to finish afterwards.
    */
+  readonly abandon: (
+    command: AbandonTaskCommand,
+  ) => Promise<
+    | { readonly kind: "applied"; readonly task: import("./contracts.js").CancelledTask<P, C> }
+    | { readonly kind: "rejected"; readonly task: Task<P, R, C> | undefined }
+  >;
+
   readonly cancel: (
     input: CancelTaskCommand,
   ) => Promise<CancelTaskResult<P, R, C>>;

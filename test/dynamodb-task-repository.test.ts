@@ -1055,3 +1055,61 @@ describe("a cancelled task is not work", () => {
     });
   });
 });
+
+describe("DynamoDbTaskRepository abandonment", () => {
+  /**
+   * Abandoning is what a worker does when the work has no subject left — the clip was deleted, the
+   * bytes are already gone. It is terminal and it is NOT a failure, so it lands in CANCELLED.
+   */
+  it("retires the task into CANCELLED, fenced on the lease it holds", async () => {
+    const subject = repository();
+    subject.client.responses.push(updateOutput(cancelled()));
+
+    await expect(
+      subject.repository.abandon({ ...fencedCommand, reason: "source object no longer exists" }),
+    ).resolves.toMatchObject({ kind: "applied", task: { state: "CANCELLED" } });
+
+    const command = (subject.client.commands[0] as UpdateCommand).input;
+
+    // The same fence `complete` carries: a worker whose lease has moved on must not retire a task
+    // another worker is now running.
+    expect(command.ConditionExpression).toContain("#owner = :owner");
+    expect(command.ConditionExpression).toContain("#epoch = :epoch");
+
+    // A CANCELLED record may not carry a scheduler descriptor — the codec refuses to decode one
+    // that does, and the reconciler must not keep finding work that is over.
+    expect(command.UpdateExpression).toContain("REMOVE #owner, #lease");
+    expect(command.UpdateExpression).toContain("#schedulerShard");
+    expect(command.ExpressionAttributeValues?.[":reason"]).toBe("source object no longer exists");
+  });
+
+  it("keeps the checkpoint, because abandoning can be regretted", async () => {
+    const subject = repository();
+    subject.client.responses.push(updateOutput(cancelled()));
+
+    await subject.repository.abandon({ ...fencedCommand, reason: "gone" });
+
+    // What was banked is what a recycle would resume from, exactly as an operator's cancel keeps it.
+    expect((subject.client.commands[0] as UpdateCommand).input.UpdateExpression).not.toContain(
+      "#checkpoint",
+    );
+  });
+
+  it("is rejected when the lease has moved on, and says what the task is now", async () => {
+    const subject = repository();
+    subject.client.responses.push(conditionalFailure(), getOutput(running()));
+
+    await expect(
+      subject.repository.abandon({ ...fencedCommand, reason: "gone" }),
+    ).resolves.toMatchObject({ kind: "rejected", task: { state: "RUNNING" } });
+  });
+
+  it("is rejected when the update returns a task in some other state", async () => {
+    const subject = repository();
+    subject.client.responses.push(updateOutput(running()));
+
+    await expect(
+      subject.repository.abandon({ ...fencedCommand, reason: "gone" }),
+    ).resolves.toMatchObject({ kind: "rejected" });
+  });
+});

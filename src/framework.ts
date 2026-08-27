@@ -45,6 +45,7 @@ export type FrameworkMetricName =
   | "TaskCancelled"
   | "TaskRecycled"
   | "TaskRetryScheduled"
+  | "TaskAbandoned"
   | "TaskSucceeded";
 
 export interface FrameworkDependencies<P, R, C> {
@@ -108,6 +109,7 @@ export type WorkerRunResult =
   | { readonly kind: "lease-lost" }
   | { readonly kind: "succeeded" }
   | { readonly kind: "retry-scheduled" }
+  | { readonly kind: "abandoned" }
   | { readonly kind: "failed" };
 
 function cleanupFor<P>(
@@ -554,6 +556,25 @@ export class WorkerFramework<P, R, C> {
         }
         await this.emit("TaskSucceeded");
         return { kind: "succeeded" };
+      }
+      /**
+       * Nothing to do, so nothing failed.
+       *
+       * Counted as its own thing rather than folded into TaskFailed: an alarm that watches
+       * failures should not fire because a clip was deleted while its poster was queued, and an
+       * operator reading the board should be able to tell "this broke" from "this became moot".
+       */
+      case "abandoned": {
+        const result = await this.dependencies.repository.abandon({
+          ...command,
+          reason: outcome.reason,
+        });
+        if (result.kind === "rejected") {
+          await this.emit("LeaseLost");
+          return { kind: "lease-lost" };
+        }
+        await this.emit("TaskAbandoned");
+        return { kind: "abandoned" };
       }
       case "failed": {
         const result = await this.dependencies.repository.fail({
