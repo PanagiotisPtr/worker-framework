@@ -858,9 +858,16 @@ describe("latency metrics", () => {
 
   it("records how long the handler ran, tagged with what it decided", async () => {
     const metrics = new RecordingMetrics();
-    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
-      metrics,
-    });
+    const subject = framework(
+      async () => {
+        // The handler takes time. Without advancing the clock every duration here is zero, and a
+        // test that only counts events passes just as happily against an implementation that
+        // records nothing but zeroes.
+        subject.clock.current = timestamp(Number(subject.clock.current) + 4);
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { metrics },
+    );
 
     const created = await subject.service.createTask({ payload: { value: "work" } });
     await subject.service.executeTask(created.taskId);
@@ -869,19 +876,42 @@ describe("latency metrics", () => {
     expect(execution).toHaveLength(1);
     expect(execution[0]?.unit).toBe("Milliseconds");
     expect(execution[0]?.dimensions?.Outcome).toBe("succeeded");
+    expect(execution[0]?.value).toBe(4);
   });
 
-  it("records the whole job's latency once it ends", async () => {
+  /**
+   * The claim the whole feature rests on: latency is bigger than execution, and the difference is
+   * the wait.
+   *
+   * A test that asserts only shape cannot tell these two numbers apart, which is the one mistake
+   * this feature can make that nobody would notice — the chart would look plausible and the SLO
+   * would be written against the wrong quantity.
+   */
+  it("counts the waiting as well as the running", async () => {
     const metrics = new RecordingMetrics();
-    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
-      metrics,
-    });
+    const subject = framework(
+      async () => {
+        subject.clock.current = timestamp(Number(subject.clock.current) + 3);
+        return { kind: "succeeded", result: { value: "done" } };
+      },
+      { metrics },
+    );
 
     const created = await subject.service.createTask({ payload: { value: "work" } });
+
+    // Time sitting in the queue before anything picked it up. Small numbers because the test
+    // lease is 10ms — a handler that outruns its lease loses it, and this test is about the
+    // arithmetic rather than about fencing.
+    subject.clock.current = timestamp(Number(subject.clock.current) + 5);
     await subject.service.executeTask(created.taskId);
 
     const latency = durations(metrics, "TaskLatencyMilliseconds");
-    expect(latency).toHaveLength(1);
+    const execution = durations(metrics, "TaskExecutionMilliseconds");
+
+    expect(execution[0]?.value).toBe(3);
+    // 5ms queued + 3ms running. NOT 3 — that is what a metric measuring the wrong thing reports,
+    // and the two are indistinguishable to any assertion that only counts events.
+    expect(latency[0]?.value).toBe(8);
     expect(latency[0]?.unit).toBe("Milliseconds");
     expect(latency[0]?.dimensions?.Outcome).toBe("succeeded");
   });
@@ -986,6 +1016,90 @@ describe("latency metrics", () => {
     expect(durations(metrics, "TaskExecutionMilliseconds")).toHaveLength(1);
   });
 
+  /**
+   * A recycled job measures from the recycle, not from the original creation.
+   *
+   * Found by adversarial review. A task keeps its row when an operator recycles it, so without
+   * resetting the field the second lifecycle's latency includes every hour the task spent FAILED
+   * waiting for a human to look at it. An operator clearing a backlog of week-old failures on a
+   * Monday would land a week-long sample per task into the series an SLO is written against — the
+   * SLO would then fire on the operator's action rather than on anything the system did.
+   */
+  it("measures a recycled job from the recycle, not from the original creation", async () => {
+    const metrics = new RecordingMetrics();
+    let shouldFail = true;
+    const subject = framework(
+      async () =>
+        shouldFail
+          ? { error: { code: "failed", message: "broken" }, kind: "failed" }
+          : { kind: "succeeded", result: { value: "done" } },
+      { metrics },
+    );
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    // The task now sits FAILED for a long time, as one does while waiting for an operator.
+    subject.clock.current = timestamp(Number(subject.clock.current) + 604_800_000);
+
+    shouldFail = false;
+    await subject.service.recycleFailedTask(created.taskId);
+    await subject.service.executeTask(created.taskId);
+
+    const latencies = durations(metrics, "TaskLatencyMilliseconds");
+    expect(latencies).toHaveLength(2);
+
+    const recycledLatency = Number(latencies[1]?.value);
+    expect(recycledLatency).toBeLessThan(1_000);
+    // Emphatically not the week. That is the number this test exists to keep out of the histogram.
+    expect(recycledLatency).toBeLessThan(604_800_000);
+  });
+
+  /**
+   * The slowest jobs in the system, which were the ones being left out.
+   *
+   * Reaching the recovery limit means the lease expired this many times, so these are by
+   * construction the longest-running work there is. Omitting them made the histogram miss its own
+   * worst tail, and left `SUM(TaskFailed)` permanently disagreeing with the latency sample count —
+   * which is the first sanity check anybody builds a dashboard with.
+   */
+  it("reports latency for a job that gave up after too many recoveries", async () => {
+    const metrics = new RecordingMetrics();
+    const expired = {
+      attempt: 3,
+      createdAt: timestamp(0),
+      executionEpoch: executionEpoch(3),
+      failureCount: 0,
+      leaseExpiresAt: timestamp(0),
+      maxFailures: 2,
+      ownerId: workerId("old-worker"),
+      payload: { value: "work" },
+      recoveryCount: 5,
+      scheduleVersion: scheduleVersion(4),
+      scheduler: {
+        at: timestamp(0),
+        reason: "LEASE_EXPIRY" as const,
+        shard: schedulerShard(0),
+      },
+      state: "RUNNING" as const,
+      taskId: taskId("generated-task"),
+      taskType: taskType("email"),
+    };
+
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+      repository: new InMemoryTaskRepository([expired]),
+    });
+
+    subject.clock.current = timestamp(60_000);
+    await expect(subject.service.executeTask(expired.taskId)).resolves.toEqual({ kind: "failed" });
+
+    const latency = durations(metrics, "TaskLatencyMilliseconds");
+    expect(latency).toHaveLength(1);
+    expect(latency[0]?.dimensions?.Outcome).toBe("failed");
+    expect(latency[0]?.value).toBe(60_000);
+  });
+
   it("never lets a failing metrics sink break a task that already did its work", async () => {
     const metrics = new RecordingMetrics();
     metrics.failure = true;
@@ -997,5 +1111,33 @@ describe("latency metrics", () => {
     const result = await subject.service.executeTask(created.taskId);
 
     expect(result.kind).toBe("succeeded");
+  });
+});
+
+/**
+ * The dimension values, which cost money.
+ *
+ * `Outcome` is derived from `outcome.kind`. TypeScript calls that a closed union; JavaScript does
+ * not, and CloudWatch bills per unique dimension combination — so a consumer returning a kind
+ * built from a video id would create one billed metric per video. The framework folds anything it
+ * does not define into `other`.
+ */
+describe("duration dimension values", () => {
+  it("folds an outcome it does not recognise into 'other' rather than billing for it", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(
+      // The shape a JS consumer, or an `as any`, can produce.
+      async () => ({ kind: `failed-vid_${"9".repeat(6)}` }) as never,
+      { metrics },
+    );
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    const outcomes = metrics.events
+      .filter((event) => event.name === "TaskExecutionMilliseconds")
+      .map((event) => event.dimensions?.Outcome);
+
+    expect(outcomes).toEqual(["other"]);
   });
 });

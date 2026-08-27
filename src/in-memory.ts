@@ -501,6 +501,10 @@ export class InMemoryTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     const recycled: PendingTask<P, C> = {
       ...baseOf(current),
       ...(current.checkpoint === undefined ? {} : { checkpoint: current.checkpoint }),
+      // Reset with the rest of the lifecycle. See the note in the Dynamo repository: keeping the
+      // original would make a recycled task's latency include every hour it spent FAILED waiting
+      // for somebody to look at it.
+      createdAt: input.now,
       failureCount: 0,
       lastError: current.lastError,
       recoveryCount: 0,

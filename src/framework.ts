@@ -72,6 +72,22 @@ export type FrameworkMetricName =
    */
   | "TaskLatencyMilliseconds";
 
+/**
+ * Every `Outcome` this framework itself sets on a duration.
+ *
+ * Kept as data rather than inferred from the union, because the point is to survive a value the
+ * type system did not stop — see `emitDuration`. Adding a new outcome means adding it here, which
+ * is the intended amount of friction for something that costs money per distinct value.
+ */
+const KNOWN_OUTCOMES = new Set<string>([
+  "abandoned",
+  "failed",
+  "lease-lost",
+  "other",
+  "retry",
+  "succeeded",
+]);
+
 export interface FrameworkDependencies<P, R, C> {
   readonly clock: Clock;
   readonly configuration: WorkerFrameworkConfiguration;
@@ -204,6 +220,11 @@ export class WorkerFramework<P, R, C> {
     }
     if (claim.kind === "recovery-limit-reached") {
       await this.emit("TaskFailed");
+      // Terminal, so it gets a latency like any other ending. These are also, by construction,
+      // the SLOWEST jobs in the system — reaching the recovery limit means the lease expired this
+      // many times — so leaving them out would make the histogram omit its own worst tail and put
+      // `SUM(TaskFailed)` permanently at odds with the latency sample count.
+      await this.emitJobLatency(claim.task, "failed");
       return { kind: "failed" };
     }
     return this.executeClaim(claim.task);
@@ -434,6 +455,7 @@ export class WorkerFramework<P, R, C> {
     if (claim.kind === "recovery-limit-reached") {
       await this.deleteMessage(message);
       await this.emit("TaskFailed");
+      await this.emitJobLatency(claim.task, "failed");
       return { kind: "failed" };
     }
 
@@ -495,7 +517,10 @@ export class WorkerFramework<P, R, C> {
   /**
    * Records how long a whole job took, on the attempt that ends it.
    *
-   * Terminal outcomes ONLY — succeeded, failed, abandoned, cancelled. A retry is not the end of a
+   * Terminal outcomes ONLY — succeeded, failed, abandoned, and a retry that exhausted its budget.
+   * NOT cancelled: `cancelTask` is an operator withdrawing work that was never going to run, and
+   * timing how long it sat there before somebody changed their mind would mix a human's decision
+   * into a measurement of the system. A retry is not the end of a
    * job, and counting one would report the job as finishing every time it fails, filling the
    * SLO's histogram with short times that no caller ever experienced. The job that retried for
    * twenty minutes should appear once, at twenty minutes.
@@ -523,9 +548,25 @@ export class WorkerFramework<P, R, C> {
     milliseconds: number,
     extraDimensions: Readonly<Record<string, string>> = {},
   ): Promise<void> {
+    /**
+     * The dimension VALUES are bounded here, not just the names.
+     *
+     * `Outcome` comes from `outcome.kind`, which TypeScript says is a closed union and JavaScript
+     * does not. A consumer written in JS, or one that widened the type with a cast, can return
+     * `{ kind: `failed-${videoId}` }` — and CloudWatch bills per unique dimension combination, so
+     * that is one billed metric per video id from a library nobody audits. Unknown values are
+     * folded into `other` rather than dropped: the datapoint is still true, and a spike in
+     * `other` is a signal that somebody is returning something this framework does not define.
+     */
+    const outcome = extraDimensions.Outcome;
+    const dimensions =
+      outcome === undefined || KNOWN_OUTCOMES.has(outcome)
+        ? extraDimensions
+        : { ...extraDimensions, Outcome: "other" };
+
     try {
       await this.dependencies.metrics.emit({
-        dimensions: { ...this.dimensions, ...extraDimensions },
+        dimensions: { ...this.dimensions, ...dimensions },
         name,
         unit: "Milliseconds",
         value: milliseconds,

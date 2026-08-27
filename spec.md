@@ -50,6 +50,10 @@ Task {
   state: PENDING | RUNNING | RETRY_WAIT | SUCCEEDED | FAILED
   executionEpoch: non-negative integer   // fencing token; monotonically rises
   attempt: non-negative integer          // rises on every successful claim
+  createdAt?: timestamp                  // when THIS lifecycle began; reset by recycle.
+                                         // Optional: records written before it existed have
+                                         // none, and they must still decode. Absent means the
+                                         // job contributes no TaskLatencyMilliseconds.
   failureCount: non-negative integer     // retryable application failures only
   recoveryCount: non-negative integer    // expired-lease claims only
   maxFailures: positive integer
@@ -313,6 +317,7 @@ schedulerReason = DISPATCH_WATCHDOG
 schedulerAt = controlNow + dispatchWatchdogTimeout
 schedulerShard = hash(taskId) mod N
 scheduleVersion = scheduleVersion + 1
+createdAt = now
 REMOVE ownerId, leaseExpiresAt, nextAttemptAt, result
 PRESERVE checkpoint, lastError, attempt, executionEpoch, maxFailures
 ```

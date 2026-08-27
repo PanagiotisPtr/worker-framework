@@ -793,6 +793,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
     const updated = await this.update({
       ConditionExpression: "#state = :failed AND #taskType = :taskType",
       ExpressionAttributeNames: {
+        "#createdAt": "createdAt",
         "#failureCount": "failureCount",
         "#lease": "leaseExpiresAt",
         "#legacyScheduler": "scheduler",
@@ -808,6 +809,7 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
         "#version": "scheduleVersion",
       },
       ExpressionAttributeValues: {
+        ":createdAt": timestampValue(input.now),
         ":failed": "FAILED",
         ":one": 1,
         ":pending": "PENDING",
@@ -820,8 +822,22 @@ export class DynamoDbTaskRepository<P, R, C> implements TaskRepository<P, R, C> 
         ":zero": 0,
       },
       Key: { taskId: input.taskId },
+      /**
+       * `createdAt` is RESET, and that is the whole point of it being here.
+       *
+       * A recycled task keeps its original creation time otherwise, so the latency metric would
+       * measure from then — including every hour the task sat in FAILED waiting for a human to
+       * look at it. An operator recycling a batch of week-old failures on Monday morning would
+       * land a week-long sample in the series an SLO is written against, once per task, and the
+       * SLO would fire on an operator's action rather than on anything the system did.
+       *
+       * Recycling is a request for the work to happen again. The clock for "how long did this
+       * take" starts when it is asked for, so the field means the current lifecycle's beginning
+       * rather than the row's.
+       */
       UpdateExpression:
         "SET #state = :pending, #failureCount = :zero, #recoveryCount = :zero, " +
+        "#createdAt = :createdAt, " +
         "#schedulerReason = :schedulerReason, #schedulerAt = :schedulerAt, " +
         "#schedulerShard = :schedulerShard, #version = #version + :one " +
         "REMOVE #owner, #lease, #nextAttemptAt, #result, #legacyScheduler",
