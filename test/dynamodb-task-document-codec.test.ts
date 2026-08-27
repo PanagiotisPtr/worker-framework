@@ -368,3 +368,53 @@ describe("cancelled task documents", () => {
     ).toThrow(/scheduler descriptor/);
   });
 });
+
+/**
+ * `createdAt`, which is optional on purpose.
+ *
+ * Every task record written before the framework recorded a creation time has no value for it. A
+ * required field would make the codec reject those documents outright, so a change that only adds
+ * a metric would instead take down every queue with work already in it.
+ */
+describe("createdAt", () => {
+  const codec = createDynamoTaskDocumentCodec(definition);
+  const base = tasks[0] as Task<Payload, Result, Checkpoint>;
+
+  it("round-trips a creation time when the task has one", () => {
+    const item = codec.encode({ ...base, createdAt: timestamp(1_700_000_000_000) });
+
+    expect(item.createdAt).toBe(1_700_000_000_000);
+    expect(codec.decode(item)).toMatchObject({ createdAt: 1_700_000_000_000 });
+  });
+
+  it("writes no attribute at all when the task has none", () => {
+    // Not `createdAt: undefined`. A record that HAS the field and holds nothing is harder to
+    // reason about later than one that plainly predates it.
+    const item = codec.encode(base);
+
+    expect("createdAt" in item).toBe(false);
+  });
+
+  it("decodes a document written before the field existed", () => {
+    const item = codec.encode(base);
+    const decoded = codec.decode(item);
+
+    expect(decoded).not.toHaveProperty("createdAt");
+    // The point: it decodes at all. A strict read here is an outage on every existing queue.
+    expect(decoded).toMatchObject({ taskId: base.taskId });
+  });
+
+  /**
+   * A value that is present but not a usable timestamp is treated as absent rather than fatal.
+   *
+   * The job still needs to run. Refusing to decode the whole record because a metrics field is
+   * malformed would trade a missing datapoint for a stuck queue, which is the wrong way round.
+   */
+  it("ignores a creation time that is not a usable timestamp", () => {
+    for (const bad of [-1, 1.5, "yesterday", null, Number.MAX_SAFE_INTEGER + 2]) {
+      const decoded = codec.decode({ ...codec.encode(base), createdAt: bad });
+
+      expect(decoded).not.toHaveProperty("createdAt");
+    }
+  });
+});

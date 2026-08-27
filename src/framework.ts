@@ -46,7 +46,31 @@ export type FrameworkMetricName =
   | "TaskRecycled"
   | "TaskRetryScheduled"
   | "TaskAbandoned"
-  | "TaskSucceeded";
+  | "TaskSucceeded"
+  /**
+   * How long one ATTEMPT's handler ran, in milliseconds.
+   *
+   * Emitted for every attempt that reached a decision, whatever that decision was, with an
+   * `Outcome` dimension. A retry that took four minutes to fail is exactly as interesting as a
+   * success that took four minutes, and averaging only the successes hides the case where a
+   * handler is slow BECAUSE it is about to give up.
+   */
+  | "TaskExecutionMilliseconds"
+  /**
+   * How long the whole job took, from the moment it was created to the moment it stopped, in
+   * milliseconds.
+   *
+   * This is the number an SLO is written against, and it is not the one above. Execution
+   * duration answers "is the handler slow"; this answers "how long did the person waiting
+   * actually wait", and the difference between them is queue time plus every retry's backoff. A
+   * transcode that fails twice and succeeds on the third attempt might run for three minutes and
+   * take twenty.
+   *
+   * Emitted once per job, on the attempt that ends it. Absent for tasks created before the
+   * framework recorded a creation time — see `createdAt`, which is optional for exactly that
+   * reason.
+   */
+  | "TaskLatencyMilliseconds";
 
 export interface FrameworkDependencies<P, R, C> {
   readonly clock: Clock;
@@ -192,6 +216,7 @@ export class WorkerFramework<P, R, C> {
     const taskId = request.taskId ?? this.dependencies.idGenerator.nextTaskId();
     const task: PendingTask<P, C> = {
       attempt: 0,
+      createdAt: now,
       executionEpoch: executionEpoch(0),
       failureCount: 0,
       maxFailures: this.dependencies.configuration.maxFailures,
@@ -457,6 +482,59 @@ export class WorkerFramework<P, R, C> {
     }
   }
 
+  /**
+   * Records a duration in milliseconds.
+   *
+   * Separate from `emit` because that one hard-codes `Count` and a value of 1, which is right for
+   * every counter here and wrong for every measurement. Folding them together would mean a
+   * counter call that forgot its value silently recording a duration of 1ms.
+   *
+   * Swallows its own failures for the same reason `emit` does: a metrics backend having a bad
+   * afternoon must not be able to fail a task that has already done its work.
+   */
+  /**
+   * Records how long a whole job took, on the attempt that ends it.
+   *
+   * Terminal outcomes ONLY — succeeded, failed, abandoned, cancelled. A retry is not the end of a
+   * job, and counting one would report the job as finishing every time it fails, filling the
+   * SLO's histogram with short times that no caller ever experienced. The job that retried for
+   * twenty minutes should appear once, at twenty minutes.
+   *
+   * Silent when the task carries no `createdAt` — see the field, which is optional so that records
+   * written before it existed still decode. A missing datapoint is the honest answer; the
+   * alternative is inventing one from the current clock and reporting a long job as instant.
+   */
+  private async emitJobLatency(
+    task: { readonly createdAt?: Timestamp },
+    outcomeName: string,
+  ): Promise<void> {
+    if (task.createdAt === undefined) {
+      return;
+    }
+
+    const elapsed = Number(this.dependencies.clock.now()) - Number(task.createdAt);
+    await this.emitDuration("TaskLatencyMilliseconds", Math.max(0, elapsed), {
+      Outcome: outcomeName,
+    });
+  }
+
+  private async emitDuration(
+    name: FrameworkMetricName,
+    milliseconds: number,
+    extraDimensions: Readonly<Record<string, string>> = {},
+  ): Promise<void> {
+    try {
+      await this.dependencies.metrics.emit({
+        dimensions: { ...this.dimensions, ...extraDimensions },
+        name,
+        unit: "Milliseconds",
+        value: milliseconds,
+      });
+    } catch {
+      // Metrics are observational and must never compromise task correctness.
+    }
+  }
+
   private async executeClaim(task: ClaimedTask<P, C>): Promise<WorkerRunResult> {
     const abortController = new AbortController();
     let cancelLeaseDeadline = this.armLeaseDeadline(abortController, task.leaseExpiresAt);
@@ -518,6 +596,15 @@ export class WorkerFramework<P, R, C> {
       task,
     };
 
+    /**
+     * Timed around the HANDLER only, and started after the claim.
+     *
+     * The claim is a conditional write that can lose a race, and a lost race is not the handler
+     * being slow. Including it would put database contention into a number people read as "how
+     * long does my job take", which is the reading this metric exists to make possible.
+     */
+    const startedAt = this.dependencies.clock.now();
+
     let outcome: TaskOutcome<R>;
     try {
       outcome = await this.dependencies.taskDefinition.handler(context);
@@ -527,9 +614,24 @@ export class WorkerFramework<P, R, C> {
       cancelLeaseDeadline();
     }
 
+    const executionMs = Math.max(0, Number(this.dependencies.clock.now()) - Number(startedAt));
+
     if (abortController.signal.aborted) {
+      /**
+       * A lost lease is still time the handler spent, and it is the single most useful duration
+       * on the board: a worker that keeps losing its lease is usually a worker running longer
+       * than the lease allows, and this is the number that says so.
+       */
+      await this.emitDuration("TaskExecutionMilliseconds", executionMs, {
+        Outcome: "lease-lost",
+      });
       return { kind: "lease-lost" };
     }
+
+    await this.emitDuration("TaskExecutionMilliseconds", executionMs, {
+      Outcome: outcome.kind,
+    });
+
     return this.persistOutcome(task, outcome);
   }
 
@@ -555,6 +657,7 @@ export class WorkerFramework<P, R, C> {
           return { kind: "lease-lost" };
         }
         await this.emit("TaskSucceeded");
+        await this.emitJobLatency(task, "succeeded");
         return { kind: "succeeded" };
       }
       /**
@@ -574,6 +677,7 @@ export class WorkerFramework<P, R, C> {
           return { kind: "lease-lost" };
         }
         await this.emit("TaskAbandoned");
+        await this.emitJobLatency(task, "abandoned");
         return { kind: "abandoned" };
       }
       case "failed": {
@@ -589,6 +693,7 @@ export class WorkerFramework<P, R, C> {
           return { kind: "lease-lost" };
         }
         await this.emit("TaskFailed");
+        await this.emitJobLatency(task, "failed");
         return { kind: "failed" };
       }
       case "retry": {
@@ -609,7 +714,10 @@ export class WorkerFramework<P, R, C> {
           return { kind: "lease-lost" };
         }
         if (result.kind === "failed") {
+          // Retries exhausted. This is the end of the job, so it is a terminal latency even
+          // though the outcome that produced it asked for another attempt.
           await this.emit("TaskFailed");
+          await this.emitJobLatency(task, "failed");
           return { kind: "failed" };
         }
         await this.emit("TaskRetryScheduled");

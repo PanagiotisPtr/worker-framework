@@ -34,6 +34,10 @@ function nextVersion(value: ScheduleVersion): ScheduleVersion {
 function baseOf<P, R, C>(task: Task<P, R, C>): BaseTask<P> {
   return {
     attempt: task.attempt,
+    // Carried through every transition. This list is explicit, so a field that is not named here
+    // is silently dropped the first time a task is claimed — which is how `createdAt` came to be
+    // present on creation and absent by the time anything wanted to measure with it.
+    ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),
     executionEpoch: task.executionEpoch,
     failureCount: task.failureCount,
     maxFailures: task.maxFailures,

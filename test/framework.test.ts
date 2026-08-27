@@ -843,3 +843,159 @@ describe("abandoning", () => {
     await expect(subject.service.runMessage(message())).resolves.toEqual({ kind: "lease-lost" });
   });
 });
+
+/**
+ * Latency metrics.
+ *
+ * Issue #10 asked for "how long a job takes to run", to write SLOs against. That is two numbers,
+ * not one, and conflating them is the mistake these tests exist to prevent: execution duration
+ * says whether the HANDLER is slow, while job latency says how long the person waiting actually
+ * waited. The difference between them is queue time plus every retry's backoff.
+ */
+describe("latency metrics", () => {
+  const durations = (metrics: RecordingMetrics, name: string): MetricEvent[] =>
+    metrics.events.filter((event) => event.name === name);
+
+  it("records how long the handler ran, tagged with what it decided", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    const execution = durations(metrics, "TaskExecutionMilliseconds");
+    expect(execution).toHaveLength(1);
+    expect(execution[0]?.unit).toBe("Milliseconds");
+    expect(execution[0]?.dimensions?.Outcome).toBe("succeeded");
+  });
+
+  it("records the whole job's latency once it ends", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    const latency = durations(metrics, "TaskLatencyMilliseconds");
+    expect(latency).toHaveLength(1);
+    expect(latency[0]?.unit).toBe("Milliseconds");
+    expect(latency[0]?.dimensions?.Outcome).toBe("succeeded");
+  });
+
+  /**
+   * The distinction the whole feature rests on.
+   *
+   * A retry is not the end of a job. Emitting job latency on one would report the job as
+   * finishing every time it fails, filling an SLO's histogram with short times nobody
+   * experienced — and the job that eventually took twenty minutes would never appear at twenty
+   * minutes at all.
+   */
+  it("does not report a job as finished when it is only retrying", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(
+      async () => ({ error: { code: "retry", message: "not yet" }, kind: "retry" }),
+      { metrics },
+    );
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    expect(durations(metrics, "TaskLatencyMilliseconds")).toHaveLength(0);
+    // The attempt still took time, and that is still worth knowing.
+    expect(durations(metrics, "TaskExecutionMilliseconds")).toHaveLength(1);
+    expect(
+      durations(metrics, "TaskExecutionMilliseconds")[0]?.dimensions?.Outcome,
+    ).toBe("retry");
+  });
+
+  it("reports latency for a job that ends in failure, not only success", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(
+      async () => ({ error: { code: "failed", message: "broken" }, kind: "failed" }),
+      { metrics },
+    );
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    const latency = durations(metrics, "TaskLatencyMilliseconds");
+    expect(latency).toHaveLength(1);
+    expect(latency[0]?.dimensions?.Outcome).toBe("failed");
+  });
+
+  it("reports latency for an abandoned job", async () => {
+    const metrics = new RecordingMetrics();
+    const subject = framework(
+      async () => ({ kind: "abandoned", reason: "the subject is gone" }),
+      { metrics },
+    );
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    await subject.service.executeTask(created.taskId);
+
+    expect(durations(metrics, "TaskLatencyMilliseconds")[0]?.dimensions?.Outcome).toBe(
+      "abandoned",
+    );
+  });
+
+  /**
+   * A task written before the framework recorded a creation time.
+   *
+   * It must still run, and it must contribute no latency datapoint. The alternative — inferring a
+   * creation time from the clock — would report a job that had been queued for hours as having
+   * taken no time at all, and would flatter precisely the SLO this metric exists to measure.
+   */
+  it("stays silent about a job whose creation time was never recorded", async () => {
+    const metrics = new RecordingMetrics();
+
+    // A task shaped the way every record in a running queue was shaped before this field existed:
+    // no `createdAt` at all. It has to run exactly as it always did.
+    const legacy = {
+      attempt: 0,
+      executionEpoch: executionEpoch(0),
+      failureCount: 0,
+      maxFailures: 2,
+      payload: { value: "work" },
+      recoveryCount: 0,
+      scheduleVersion: scheduleVersion(1),
+      scheduler: {
+        at: timestamp(0),
+        reason: "DISPATCH_WATCHDOG" as const,
+        shard: schedulerShard(0),
+      },
+      state: "PENDING" as const,
+      taskId: taskId("legacy-task"),
+      taskType: taskType("email"),
+    };
+
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+      repository: new InMemoryTaskRepository([legacy]),
+    });
+
+    await expect(subject.service.executeTask(legacy.taskId)).resolves.toEqual({
+      kind: "succeeded",
+    });
+
+    expect(durations(metrics, "TaskLatencyMilliseconds")).toHaveLength(0);
+    // The attempt itself is still timed — a missing creation time says nothing about this run.
+    expect(durations(metrics, "TaskExecutionMilliseconds")).toHaveLength(1);
+  });
+
+  it("never lets a failing metrics sink break a task that already did its work", async () => {
+    const metrics = new RecordingMetrics();
+    metrics.failure = true;
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+    const result = await subject.service.executeTask(created.taskId);
+
+    expect(result.kind).toBe("succeeded");
+  });
+});

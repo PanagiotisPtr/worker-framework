@@ -212,6 +212,7 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
       const value = record(item, "task document");
       let base: {
         readonly attempt: number;
+        readonly createdAt?: ReturnType<typeof timestamp>;
         readonly executionEpoch: ReturnType<typeof executionEpoch>;
         readonly failureCount: number;
         readonly maxFailures: number;
@@ -228,6 +229,12 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
         }
         base = {
           attempt: nonNegativeInteger(value, "attempt"),
+          // Absent on every record written before this field existed, which is why it is read
+          // permissively rather than through `nonNegativeInteger`: a strict read would reject
+          // those records and take down every queue that already had work in it.
+          ...(typeof value.createdAt === "number" && Number.isSafeInteger(value.createdAt) && value.createdAt >= 0
+            ? { createdAt: timestamp(value.createdAt) }
+            : {}),
           executionEpoch: executionEpoch(nonNegativeInteger(value, "executionEpoch")),
           failureCount: nonNegativeInteger(value, "failureCount"),
           maxFailures: positiveInteger(value, "maxFailures"),
@@ -343,6 +350,10 @@ export function createDynamoTaskDocumentCodec<P, R, C>(
       }
       const base = {
         attempt: task.attempt,
+        // Written only when the task has one. Persisting `undefined` would put an empty attribute
+        // on the row, and a record that HAS the field but holds nothing is harder to reason about
+        // later than one that simply predates it.
+        ...(task.createdAt === undefined ? {} : { createdAt: Number(task.createdAt) }),
         executionEpoch: Number(task.executionEpoch),
         failureCount: task.failureCount,
         maxFailures: task.maxFailures,

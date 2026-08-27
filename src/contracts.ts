@@ -116,6 +116,19 @@ export interface SchedulerDescriptor {
 
 export interface BaseTask<P> {
   readonly attempt: number;
+  /**
+   * When the task was first created.
+   *
+   * OPTIONAL, and it has to stay optional. Every task record written before this field existed
+   * has no value for it, and a required field would make the codec reject those records outright
+   * — turning a metrics improvement into an outage on every queue with a task already in it.
+   *
+   * Absent means "created before the framework recorded this", and the only consequence is that
+   * the job contributes no `TaskLatencyMilliseconds`. It is never inferred: guessing a creation
+   * time from the current clock would report a multi-hour job as instantaneous and quietly
+   * flatter the very SLO this exists to measure.
+   */
+  readonly createdAt?: Timestamp;
   readonly executionEpoch: ExecutionEpoch;
   readonly failureCount: number;
   readonly maxFailures: number;
