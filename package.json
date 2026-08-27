@@ -1,6 +1,6 @@
 {
   "name": "@embedded-video/worker-framework",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "A type-safe DynamoDB/SQS worker framework with fenced execution.",
   "type": "module",
