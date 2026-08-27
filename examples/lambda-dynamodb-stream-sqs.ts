@@ -18,6 +18,7 @@ import {
   createLambdaSqsHandler,
   createScheduledReconcilerHandler,
   defineTask,
+  requireSecureUrl,
   workerFrameworkConfigurationFromEnvironment,
   workerId,
   type Codec,
@@ -108,7 +109,18 @@ async function sendEmail(
   idempotencyKey: string,
   abortSignal: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(requiredEnvironment("EMAIL_API_URL"), {
+  /**
+   * The provider URL is checked before the token is attached, not after.
+   *
+   * `requiredEnvironment` only proves a value is non-empty, so `EMAIL_API_URL=http://provider…`
+   * used to send this bearer token across a network in the clear — a leaked credential rather
+   * than merely readable traffic, and nothing in the response would say so. `requireSecureUrl`
+   * refuses plaintext to any host but loopback, so a stub provider in a test still works.
+   *
+   * Worth doing in an EXAMPLE precisely because it is an example: this file is the shape people
+   * copy when they write their own handler, and a copied mistake is the one that spreads.
+   */
+  const response = await fetch(requireSecureUrl(requiredEnvironment("EMAIL_API_URL"), "EMAIL_API_URL"), {
     body: JSON.stringify(payload),
     headers: {
       Authorization: `Bearer ${requiredEnvironment("EMAIL_API_TOKEN")}`,

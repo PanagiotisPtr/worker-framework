@@ -9,6 +9,7 @@ import {
   isTerminal,
   mathRandomSource,
   normalizeThrownError,
+  requireSecureUrl,
   SCHEDULER_SHARD_HASH_VERSION,
   scheduleVersion,
   schedulerShardFor,
@@ -252,5 +253,41 @@ describe("queue URL transport", () => {
 
   it("still refuses a protocol that is neither", () => {
     expect(() => withQueueUrl("ftp://sqs.example.test/queue")).toThrow(/HTTP\(S\)/);
+  });
+});
+
+/**
+ * `requireSecureUrl` as a reusable guard.
+ *
+ * Exported because the queue is not the only thing a worker talks to. The framework's own
+ * reference handler attached a bearer token to `EMAIL_API_URL` after checking only that it was
+ * non-empty — so a plaintext URL there leaked a credential, which is worse than the readable
+ * traffic the queue check prevents, and nothing in the response would have said so.
+ */
+describe("requireSecureUrl", () => {
+  it("refuses plaintext to a remote host and names it", () => {
+    expect(() => requireSecureUrl("http://provider.example.com/send", "EMAIL_API_URL")).toThrow(
+      /EMAIL_API_URL.*provider\.example\.com/s,
+    );
+  });
+
+  it("allows https", () => {
+    expect(requireSecureUrl("https://provider.example.com/send", "EMAIL_API_URL")).toBe(
+      "https://provider.example.com/send",
+    );
+  });
+
+  it("allows plaintext to loopback, so a stub provider in a test still works", () => {
+    expect(requireSecureUrl("http://127.0.0.1:8080/send", "EMAIL_API_URL")).toBe(
+      "http://127.0.0.1:8080/send",
+    );
+  });
+
+  it("refuses a non-HTTP protocol", () => {
+    expect(() => requireSecureUrl("file:///etc/passwd", "EMAIL_API_URL")).toThrow(/HTTP\(S\)/);
+  });
+
+  it("refuses an empty value under the name it was given", () => {
+    expect(() => requireSecureUrl("   ", "EMAIL_API_URL")).toThrow(/EMAIL_API_URL/);
   });
 });

@@ -91,38 +91,46 @@ function requireName(value: string, name: string): string {
  */
 const PLAINTEXT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
-function requireQueueUrl(value: string): string {
-  const queueUrl = requireName(value, "queueUrl");
+/**
+ * An absolute HTTP(S) URL that will not put a secret on the wire in the clear.
+ *
+ * EXPORTED, because the queue is not the only thing a worker talks to. A handler that attaches a
+ * bearer token to an outbound call has exactly the same problem and no obvious place to solve it
+ * — the framework's own reference handler had this bug, sending a provider token to whatever
+ * `EMAIL_API_URL` happened to say, over whatever protocol it happened to name.
+ *
+ * Plaintext to LOOPBACK is allowed. A request that never leaves the machine cannot be read off
+ * the wire, and it is how anyone runs against LocalStack, ElasticMQ, or a stub provider in a
+ * test. Refusing it outright would push people to skip the check rather than satisfy it, which
+ * is the worse outcome.
+ *
+ * Plaintext to anywhere else is refused, and the error names the host. A configuration mistake
+ * should stop a worker starting, not be discovered later in a packet capture.
+ */
+export function requireSecureUrl(value: string, name: string): string {
+  const url = requireName(value, name);
   let parsed: URL;
   try {
-    parsed = new URL(queueUrl);
+    parsed = new URL(url);
   } catch {
-    throw new TypeError("queueUrl must be an absolute HTTP(S) URL");
+    throw new TypeError(`${name} must be an absolute HTTP(S) URL`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new TypeError("queueUrl must be an absolute HTTP(S) URL");
+    throw new TypeError(`${name} must be an absolute HTTP(S) URL`);
   }
-
-  /**
-   * Plaintext to a REMOTE host is refused.
-   *
-   * This function is the documented production startup path, and it accepted `http://` to
-   * anywhere — so a single mistyped or tampered environment variable sent every queue operation,
-   * with its credentials, over a network in the clear. Nothing downstream would notice: SQS
-   * answers over both, so the only symptom is that the traffic is readable.
-   *
-   * Refused HERE rather than left to the caller because this is the only place that sees the URL
-   * before anything is sent, and a configuration error should stop a worker starting rather than
-   * be discovered in a packet capture.
-   */
   if (parsed.protocol === "http:" && !PLAINTEXT_HOSTS.has(parsed.hostname)) {
     throw new TypeError(
-      `queueUrl must use https for a remote host; ${parsed.hostname} was given over plaintext http. ` +
-        "Plaintext is permitted only for loopback, where the request never reaches a network.",
+      `${name} must use https for a remote host; ${parsed.hostname} was given over plaintext ` +
+        "http. Plaintext is permitted only for loopback, where the request never reaches a " +
+        "network.",
     );
   }
 
-  return queueUrl;
+  return url;
+}
+
+function requireQueueUrl(value: string): string {
+  return requireSecureUrl(value, "queueUrl");
 }
 
 function requireEnvironmentValue(environment: Environment, name: string): string {
