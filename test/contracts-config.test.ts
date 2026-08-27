@@ -291,3 +291,49 @@ describe("requireSecureUrl", () => {
     expect(() => requireSecureUrl("   ", "EMAIL_API_URL")).toThrow(/EMAIL_API_URL/);
   });
 });
+
+/**
+ * Practical ceilings on configuration.
+ *
+ * Reported as a billing finding (embedded-video#8): every one of these accepted
+ * `Number.MAX_SAFE_INTEGER`, which is not a bound. The values below are deliberately generous —
+ * the job is to catch a typo or a paste, not to express an opinion about how anyone runs a queue.
+ */
+describe("configuration ceilings", () => {
+  const withInput = (overrides: Record<string, number>) =>
+    createWorkerFrameworkConfiguration({ ...configurationInput, ...overrides });
+
+  it("refuses a shard count that would query itself to death", () => {
+    // One DynamoDB query per shard per reconcile pass. At this scale a pass never finishes, the
+    // Lambda times out, and the next one starts again from shard zero.
+    expect(() => withInput({ schedulerShardCount: Number.MAX_SAFE_INTEGER })).toThrow(RangeError);
+  });
+
+  it("refuses retry counts that are not ceilings", () => {
+    expect(() => withInput({ maxFailures: Number.MAX_SAFE_INTEGER })).toThrow(RangeError);
+    expect(() => withInput({ maxRecoveries: Number.MAX_SAFE_INTEGER })).toThrow(RangeError);
+  });
+
+  it("refuses a duration that overflows the arithmetic it feeds", () => {
+    // Far outside Node's timer range, so a lease deadline computed from it never fires.
+    expect(() => withInput({ leaseDurationMs: Number.MAX_SAFE_INTEGER })).toThrow(RangeError);
+    expect(() => withInput({ maxRetryDelayMs: Number.MAX_SAFE_INTEGER })).toThrow(RangeError);
+  });
+
+  it("still accepts values any real deployment would use", () => {
+    const configuration = withInput({
+      leaseDurationMs: 15 * 60 * 1000,
+      maxFailures: 10,
+      maxRecoveries: 5,
+      schedulerShardCount: 16,
+    });
+
+    expect(configuration.schedulerShardCount).toBe(16);
+  });
+
+  it("defaults the dispatch budget rather than demanding one", () => {
+    // Added to bound a cost. Making it mandatory would have broken every existing consumer to
+    // do it.
+    expect(createWorkerFrameworkConfiguration(configurationInput).maxDispatchAgeMs).toBeGreaterThan(0);
+  });
+});

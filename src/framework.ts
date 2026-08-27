@@ -37,6 +37,7 @@ import type {
 export type FrameworkMetricName =
   | "ConditionalClaimRejected"
   | "DispatchCleanupFailed"
+  | "DispatchAbandoned"
   | "DispatchFailed"
   | "DispatchPublished"
   | "LeaseLost"
@@ -128,6 +129,8 @@ export type RecycleFailedTaskResult<P, C> =
     });
 
 export interface ReconcileReport {
+  /** Tasks given up on because the queue refused them for longer than the dispatch budget. */
+  readonly abandoned: number;
   readonly acquired: number;
   readonly cleanupApplied: number;
   readonly notAcquired: number;
@@ -136,6 +139,7 @@ export interface ReconcileReport {
 }
 
 interface MutableReconcileReport {
+  abandoned: number;
   acquired: number;
   cleanupApplied: number;
   notAcquired: number;
@@ -424,6 +428,7 @@ export class WorkerFramework<P, R, C> {
       acquired: 0,
       cleanupApplied: 0,
       notAcquired: 0,
+      abandoned: 0,
       publishFailures: 0,
       published: 0,
     };
@@ -790,6 +795,7 @@ export class WorkerFramework<P, R, C> {
     } catch {
       report.publishFailures += 1;
       await this.emit("DispatchFailed");
+      await this.abandonUndispatchable(candidate, now, report);
       return;
     }
 
@@ -801,6 +807,57 @@ export class WorkerFramework<P, R, C> {
       report.cleanupApplied += 1;
     }
     await this.emit("DispatchPublished");
+  }
+
+  /**
+   * Gives up on a task that cannot be handed to the queue.
+   *
+   * Dispatch failures were bounded by nothing. The descriptor is left where it is, so it becomes
+   * due again on the next pass, and the next — neither `maxFailures` nor `maxRecoveries` applies,
+   * because no handler ever claimed it. A denied `sqs:SendMessage`, a deleted queue, a mistyped
+   * URL or a KMS policy error billed a query, an update and a failed publish on every schedule,
+   * forever (embedded-video#8).
+   *
+   * CANCELLED rather than FAILED. Failure is a statement about the work — this task's handler
+   * never ran, and its payload may be perfectly good; what is broken is the transport, which is
+   * the operator's problem and not this task's. Cancelling also stops it being retried by a
+   * recycle, which failure would invite and which would fail in exactly the same way.
+   *
+   * `DispatchAbandoned` is emitted so this is alarmable. It should be rare enough that any of it
+   * is worth a look: it means work was thrown away because the queue could not be reached for
+   * hours, and the tasks behind it are gone.
+   */
+  private async abandonUndispatchable(
+    candidate: SchedulerCandidate<P, R, C>,
+    now: Timestamp,
+    report: MutableReconcileReport,
+  ): Promise<void> {
+    const createdAt = candidate.task.createdAt;
+
+    // No age, so no budget. These records predate `createdAt`, and discarding work for being old
+    // enough to lack a timestamp would turn a cost control into an outage.
+    if (createdAt === undefined) {
+      return;
+    }
+
+    const age = timestampValue(now) - timestampValue(createdAt);
+    if (age < this.dependencies.configuration.maxDispatchAgeMs) {
+      return;
+    }
+
+    const cancelled = await this.dependencies.repository.cancel({
+      now,
+      reason:
+        `undispatchable for ${Math.round(age / 1000)}s: the work queue refused every publish. ` +
+        "Cancelled rather than retried forever; see DispatchAbandoned.",
+      taskId: candidate.task.taskId,
+      taskType: candidate.task.taskType,
+    });
+
+    if (cancelled.kind === "cancelled") {
+      report.abandoned += 1;
+      await this.emit("DispatchAbandoned");
+    }
   }
 
   private eligibilityCutoff(now: Timestamp): Timestamp {

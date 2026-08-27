@@ -360,6 +360,7 @@ describe("WorkerFramework", () => {
     await subject.service.createTask({ payload: { value: "work" } });
     subject.clock.current = timestamp(5);
     expect(await subject.service.reconcileOnce()).toEqual({
+      abandoned: 0,
       acquired: 1,
       cleanupApplied: 1,
       notAcquired: 0,
@@ -1139,5 +1140,101 @@ describe("duration dimension values", () => {
       .map((event) => event.dimensions?.Outcome);
 
     expect(outcomes).toEqual(["other"]);
+  });
+});
+
+/**
+ * A queue that never accepts anything.
+ *
+ * Reported as a billing finding (embedded-video#8): a dispatch failure incremented a metric and
+ * left the descriptor where it was, so it became due again on the next pass and the next. Neither
+ * `maxFailures` nor `maxRecoveries` applied, because no handler ever claimed the task — so a
+ * denied `sqs:SendMessage`, a deleted queue or a mistyped URL billed a query, an update and a
+ * failed publish on every schedule, for as long as the account existed.
+ */
+describe("undispatchable work", () => {
+  const brokenQueue = () => {
+    const queue = new RecordingQueue();
+    queue.publishFailure = true;
+    return queue;
+  };
+
+  it("keeps trying while the failure could still be temporary", async () => {
+    const queue = brokenQueue();
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      queue,
+    });
+
+    await subject.service.createTask({ payload: { value: "work" } });
+
+    // A minute in. A queue outage, a throttle or a deploy window all look like this, and throwing
+    // the work away because the first publish failed would lose tasks over a blip.
+    subject.clock.current = timestamp(60_000);
+    const report = await subject.service.reconcileOnce();
+
+    expect(report.publishFailures).toBe(1);
+    expect(report.abandoned).toBe(0);
+  });
+
+  it("gives up once the queue has refused for longer than the budget", async () => {
+    const queue = brokenQueue();
+    const metrics = new RecordingMetrics();
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      metrics,
+      queue,
+    });
+
+    const created = await subject.service.createTask({ payload: { value: "work" } });
+
+    // Past the six-hour default. At this point the queue is not coming back on its own.
+    subject.clock.current = timestamp(7 * 60 * 60 * 1000);
+    const report = await subject.service.reconcileOnce();
+
+    expect(report.abandoned).toBe(1);
+    expect(metrics.events.map((event) => event.name)).toContain("DispatchAbandoned");
+
+    // And the point of all of it: the task is terminal, so the next pass has nothing to do.
+    const stored = await subject.repository.get(created.taskId);
+    expect(stored?.state).toBe("CANCELLED");
+
+    const second = await subject.service.reconcileOnce();
+    expect(second.acquired).toBe(0);
+    expect(second.publishFailures).toBe(0);
+  });
+
+  /**
+   * A task written before `createdAt` existed has no age, so no budget applies to it. Discarding
+   * work for being old enough to lack a timestamp would turn a cost control into an outage.
+   */
+  it("never discards a task whose age it cannot know", async () => {
+    const queue = brokenQueue();
+    const legacy = {
+      attempt: 0,
+      executionEpoch: executionEpoch(0),
+      failureCount: 0,
+      maxFailures: 2,
+      payload: { value: "work" },
+      recoveryCount: 0,
+      scheduleVersion: scheduleVersion(1),
+      scheduler: {
+        at: timestamp(0),
+        reason: "DISPATCH_WATCHDOG" as const,
+        shard: schedulerShard(0),
+      },
+      state: "PENDING" as const,
+      taskId: taskId("legacy-task"),
+      taskType: taskType("email"),
+    };
+
+    const subject = framework(async () => ({ kind: "succeeded", result: { value: "done" } }), {
+      queue,
+      repository: new InMemoryTaskRepository([legacy]),
+    });
+
+    subject.clock.current = timestamp(30 * 24 * 60 * 60 * 1000);
+    const report = await subject.service.reconcileOnce();
+
+    expect(report.publishFailures).toBe(1);
+    expect(report.abandoned).toBe(0);
   });
 });

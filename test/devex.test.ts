@@ -355,6 +355,7 @@ describe("developer experience facades", () => {
         calls.push(limit ?? 100);
         return {
           acquired: 0,
+          abandoned: 0,
           cleanupApplied: 0,
           notAcquired: 0,
           publishFailures: 0,
@@ -364,7 +365,7 @@ describe("developer experience facades", () => {
     });
     await expect(scheduled()).resolves.toMatchObject({ published: 0 });
     expect(calls).toEqual([100]);
-    expect(() => createScheduledReconcilerHandler({ reconcileOnce: async () => ({ acquired: 0, cleanupApplied: 0, notAcquired: 0, publishFailures: 0, published: 0 }) }, { limitPerShard: 0 })).toThrow("limitPerShard");
+    expect(() => createScheduledReconcilerHandler({ reconcileOnce: async () => ({ abandoned: 0, acquired: 0, cleanupApplied: 0, notAcquired: 0, publishFailures: 0, published: 0 }) }, { limitPerShard: 0 })).toThrow("limitPerShard");
 
     const lines: string[] = [];
     const writer: MetricLineWriter = {
