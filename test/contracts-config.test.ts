@@ -211,3 +211,46 @@ describe("contracts and configuration", () => {
     });
   });
 });
+
+/**
+ * Plaintext transport for the work queue.
+ *
+ * Reported against this repo (embedded-video#7): this function is the documented production
+ * startup path and it accepted `http://` to any host, so one mistyped or tampered environment
+ * variable put every queue operation and its credentials on the wire in the clear. Nothing
+ * downstream notices — SQS answers over both — so the only symptom is that the traffic is
+ * readable by anyone on the path.
+ */
+describe("queue URL transport", () => {
+  const withQueueUrl = (queueUrl: string) =>
+    createWorkerFrameworkConfiguration({ ...configurationInput, queueUrl });
+
+  it("refuses plaintext to a remote host", () => {
+    expect(() => withQueueUrl("http://sqs.eu-west-1.amazonaws.com/123/work")).toThrow(/https/);
+  });
+
+  it("names the host it refused, so the mistake is obvious from the message", () => {
+    expect(() => withQueueUrl("http://sqs.example.test/queue")).toThrow(/sqs\.example\.test/);
+  });
+
+  it("accepts https to a remote host", () => {
+    expect(withQueueUrl("https://sqs.example.test/queue").queueUrl).toBe(
+      "https://sqs.example.test/queue",
+    );
+  });
+
+  /**
+   * Loopback stays allowed. A request that never leaves the machine cannot be read off the wire,
+   * and this is how anyone runs against LocalStack or ElasticMQ — refusing it would push people
+   * to disable the check rather than satisfy it.
+   */
+  it("still allows plaintext to loopback, where there is no wire to read", () => {
+    for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
+      expect(withQueueUrl(`http://${host}:9324/queue`).queueUrl).toBe(`http://${host}:9324/queue`);
+    }
+  });
+
+  it("still refuses a protocol that is neither", () => {
+    expect(() => withQueueUrl("ftp://sqs.example.test/queue")).toThrow(/HTTP\(S\)/);
+  });
+});

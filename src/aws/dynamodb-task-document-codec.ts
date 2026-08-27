@@ -85,7 +85,28 @@ function jsonValue(value: unknown, name: string, ancestors: ReadonlySet<object> 
   }
   const result: Record<string, JsonValue> = {};
   for (const [key, nested] of Object.entries(value)) {
-    result[key] = jsonValue(nested, name, nextAncestors);
+    /**
+     * `defineProperty`, not assignment, and the difference is only visible for one key.
+     *
+     * `result["__proto__"] = x` does not create a property. It invokes the setter inherited from
+     * `Object.prototype` and REPLACES this object's prototype — so a payload carrying a legal own
+     * property named `__proto__` came out of here with that key missing and its value grafted
+     * onto the prototype chain instead. `Object.keys` no longer showed it, and `result.polluted`
+     * answered for a property the object did not have.
+     *
+     * A task payload is merchant data. That makes this both silent corruption of something a
+     * customer sent and a prototype-pollution primitive reachable from outside, which is why it
+     * is worth four lines of explanation.
+     *
+     * `defineProperty` writes an own data property under any name, including that one, and never
+     * consults a setter.
+     */
+    Object.defineProperty(result, key, {
+      configurable: true,
+      enumerable: true,
+      value: jsonValue(nested, name, nextAncestors),
+      writable: true,
+    });
   }
   return result;
 }

@@ -418,3 +418,73 @@ describe("createdAt", () => {
     }
   });
 });
+
+/**
+ * A payload key named `__proto__`.
+ *
+ * Reported as a security finding against this repo (embedded-video#6) and reproduced before
+ * fixing: the normalizer built a plain object and assigned with `result[key] = …`, which for this
+ * one key does not create a property at all — it invokes the inherited setter and replaces the
+ * object's prototype. The key vanished from the output and its value appeared on the prototype
+ * chain, so `Object.keys` did not list it and a lookup for a property the object never had
+ * answered anyway.
+ *
+ * Task payloads carry merchant data, which makes that both silent corruption of a customer's
+ * input and a prototype-pollution primitive reachable from outside the system.
+ */
+describe("__proto__ in a payload", () => {
+  /**
+   * A codec that passes its payload straight through.
+   *
+   * The fixture codec above rebuilds `{ name }` field by field, so it discards a `__proto__` key
+   * before the normalizer ever sees one — which made the first version of these tests pass while
+   * testing nothing. A real consumer is free to write a codec that preserves what it was given,
+   * and that consumer is the one this bug reaches.
+   */
+  const passThrough = defineTask<Record<string, unknown>, Result, Checkpoint>({
+    checkpoint: checkpointCodec,
+    handler: async () => ({ kind: "succeeded", result: { delivered: true } }),
+    payload: {
+      decode: (value: JsonValue) => ({ ok: true as const, value: value as Record<string, unknown> }),
+      encode: (value: Record<string, unknown>) => value as JsonValue,
+    },
+    result: resultCodec,
+    taskType: definition.taskType,
+  });
+
+  const codec = createDynamoTaskDocumentCodec(passThrough);
+  const base = tasks[0] as unknown as Task<Record<string, unknown>, Result, Checkpoint>;
+
+  it("is kept as an ordinary own property rather than interpreted", () => {
+    // JSON.parse rather than a literal: a literal `{ __proto__: … }` sets the prototype at parse
+    // time, so the test would not be testing what it claims to.
+    const hostile = JSON.parse('{"name":"real","__proto__":{"polluted":true}}') as Record<string, unknown>;
+
+    const item = codec.encode({ ...base, payload: hostile });
+    const payload = (item as { payload: Record<string, unknown> }).payload;
+
+    // The key must survive as an own property.
+    expect(Object.prototype.hasOwnProperty.call(payload, "__proto__")).toBe(true);
+    expect(Object.keys(payload).sort()).toEqual(["__proto__", "name"]);
+  });
+
+  it("does not leak onto the prototype of the encoded object", () => {
+    const hostile = JSON.parse('{"name":"real","__proto__":{"polluted":true}}') as Record<string, unknown>;
+
+    const item = codec.encode({ ...base, payload: hostile });
+    const payload = (item as { payload: Record<string, unknown> }).payload;
+
+    expect(Object.getPrototypeOf(payload)).toBe(Object.prototype);
+    // A value smuggled through __proto__ must not become readable on the object.
+    expect((payload as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  it("leaves Object.prototype itself alone", () => {
+    const hostile = JSON.parse('{"name":"real","__proto__":{"globallyPolluted":true}}') as Record<string, unknown>;
+
+    codec.encode({ ...base, payload: hostile });
+
+    // Encoding a payload must never affect objects it has nothing to do with.
+    expect(({} as { globallyPolluted?: unknown }).globallyPolluted).toBeUndefined();
+  });
+});

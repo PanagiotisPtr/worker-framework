@@ -81,6 +81,16 @@ function requireName(value: string, name: string): string {
   return value;
 }
 
+/**
+ * Hosts that may be reached over plaintext.
+ *
+ * Loopback only. A request that never leaves the machine cannot be read off the wire, and this is
+ * how anyone runs against LocalStack or ElasticMQ — refusing it outright would push people to
+ * disable the check rather than satisfy it, which is worse than allowing the case that is
+ * genuinely safe.
+ */
+const PLAINTEXT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
 function requireQueueUrl(value: string): string {
   const queueUrl = requireName(value, "queueUrl");
   let parsed: URL;
@@ -92,6 +102,26 @@ function requireQueueUrl(value: string): string {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new TypeError("queueUrl must be an absolute HTTP(S) URL");
   }
+
+  /**
+   * Plaintext to a REMOTE host is refused.
+   *
+   * This function is the documented production startup path, and it accepted `http://` to
+   * anywhere — so a single mistyped or tampered environment variable sent every queue operation,
+   * with its credentials, over a network in the clear. Nothing downstream would notice: SQS
+   * answers over both, so the only symptom is that the traffic is readable.
+   *
+   * Refused HERE rather than left to the caller because this is the only place that sees the URL
+   * before anything is sent, and a configuration error should stop a worker starting rather than
+   * be discovered in a packet capture.
+   */
+  if (parsed.protocol === "http:" && !PLAINTEXT_HOSTS.has(parsed.hostname)) {
+    throw new TypeError(
+      `queueUrl must use https for a remote host; ${parsed.hostname} was given over plaintext http. ` +
+        "Plaintext is permitted only for loopback, where the request never reaches a network.",
+    );
+  }
+
   return queueUrl;
 }
 
